@@ -282,5 +282,17 @@ unsafe extern "C" {
         params: *const deepgemm_fp8_gemm_scale_transform_params_t,
     ) -> deepgemm_status_t;
 
+    pub fn deepgemm_fp8_fp4_gemm_nt_workspace_elements(
+        m: i64,
+        n: i64,
+        k: i64,
+        b_dtype: deepgemm_dtype_t,
+        out: *mut u64,
+    ) -> deepgemm_status_t;
+    pub fn deepgemm_fp8_fp4_gemm_nt(
+        params: *const deepgemm_fp8_gemm_nt_params_t,
+        workspace: *mut f32,
+        workspace_elements: u64,
+    ) -> deepgemm_status_t;
     pub fn deepgemm_fp8_gemm_nt(params: *const deepgemm_fp8_gemm_nt_params_t) -> deepgemm_status_t;
 }

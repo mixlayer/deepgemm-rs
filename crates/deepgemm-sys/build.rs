@@ -166,6 +166,11 @@ fn validate_deepgemm_root(path: PathBuf, source: &str) -> PathBuf {
     );
     require_path(
         &root,
+        "deep_gemm/include/deep_gemm/impls/sm120_split_k_reduce.cuh",
+        source,
+    );
+    require_path(
+        &root,
         "deep_gemm/include/deep_gemm/legacy/impls/sm120_fp8_mqa_logits.cuh",
         source,
     );

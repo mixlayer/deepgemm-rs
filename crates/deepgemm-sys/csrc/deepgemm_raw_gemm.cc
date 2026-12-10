@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -64,6 +65,7 @@ struct GemmConfig {
   StorageConfig storage;
   PipelineConfig pipeline;
   LaunchConfig launch;
+  int split_k = 1;
 };
 
 struct LayoutInfo {
@@ -187,7 +189,7 @@ void print_gemm_config_once(
       << ", swizzle_b=" << config.storage.swizzle_b_mode
       << ", swizzle_cd=" << config.storage.swizzle_cd_mode << "), "
       << "pipeline(stages=" << config.pipeline.num_stages
-      << ", smem=" << config.pipeline.smem_size << "), "
+      << ", smem=" << config.pipeline.smem_size << ", split_k=" << config.split_k << "), "
       << "launch(threads=" << config.launch.num_threads
       << ", cluster=" << config.layout.cluster_size() << "), "
       << "layout_info(waves=" << info.num_waves
@@ -784,7 +786,8 @@ std::string sm100_fp8_gemm_1d1d_code(
     int gran_k_a,
     int gran_k_b,
     const GemmConfig& config,
-    int num_sms) {
+    int num_sms,
+    bool mixed_fp4) {
   std::ostringstream code;
   code
       << "#include <deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh>\n\n"
@@ -806,7 +809,7 @@ std::string sm100_fp8_gemm_1d1d_code(
       << "        " << num_sms << ",\n"
       << "        " << (config.layout.swap_ab ? "true" : "false") << ", true,\n"
       << "        GemmType::Normal, false,\n"
-      << "        cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::bfloat16_t,\n"
+      << "        cutlass::float_e4m3_t, " << (mixed_fp4 ? "cutlass::detail::float_e2m1_unpacksmem_t" : "cutlass::float_e4m3_t") << ", cutlass::bfloat16_t,\n"
       << "        epilogue::operators::Identity\n"
       << "    >);\n"
       << "};\n";
@@ -820,14 +823,16 @@ void validate_common_gemm_nt(
     int64_t* n_out,
     int64_t* k_out) {
   require_contiguous_2d(params.a, DEEPGEMM_DTYPE_FP8_E4M3, "a");
-  require_contiguous_2d(params.b, DEEPGEMM_DTYPE_FP8_E4M3, "b");
+  const bool mixed_fp4 = params.b.dtype == DEEPGEMM_DTYPE_PACKED_FP4_E2M1;
+  require_contiguous_2d(params.b, mixed_fp4 ? DEEPGEMM_DTYPE_PACKED_FP4_E2M1 : DEEPGEMM_DTYPE_FP8_E4M3, "b");
   require_contiguous_2d_mut(params.d, DEEPGEMM_DTYPE_BF16, "d");
 
   const int64_t m = params.a.shape[0];
   const int64_t k = params.a.shape[1];
   const int64_t n = params.b.shape[0];
-  if (params.b.shape[1] != k) {
-    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "b shape must be [n, k] with the same k as a");
+  if (mixed_fp4 ? (k % 128 != 0 || params.b.shape[1] != k / 2) : params.b.shape[1] != k) {
+    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT,
+        "FP8 GEMM b must be [n, k]; packed FP4 b must be [n, k/2] with k divisible by 128");
   }
   require_shape_2d_mut(params.d, m, n, "d");
   if (n % 8 != 0) {
@@ -938,7 +943,8 @@ void launch_sm100_fp8_gemm_nt(
     int k,
     int num_sms) {
   constexpr int gran_k_a = 128;
-  constexpr int gran_k_b = 128;
+  const bool mixed_fp4 = params.b.dtype == DEEPGEMM_DTYPE_PACKED_FP4_E2M1;
+  const int gran_k_b = mixed_fp4 ? 32 : 128;
   LayoutInfo layout_info;
   const auto config = sm100_best_config(m, n, k, num_sms, &layout_info);
   print_gemm_config_once("SM100", m, n, k, num_sms, config, layout_info);
@@ -1001,7 +1007,7 @@ void launch_sm100_fp8_gemm_nt(
           gran_k_a,
           gran_k_b,
           config,
-          num_sms));
+          num_sms, mixed_fp4));
 
   LaunchArgs launch_args;
   launch_args.grid_x = num_sms;
@@ -1031,59 +1037,163 @@ void launch_sm100_fp8_gemm_nt(
       tensor_map_cd);
 }
 
-void launch_sm120_fp8_gemm_nt(
-    const deepgemm_fp8_gemm_nt_params_t& params,
-    int m,
-    int n,
-    int k,
-    int num_sms) {
-  // ponytail: fixed dense tile, no split-K workspace; port SM120's full
-  // shape-dependent heuristics when decode/prefill benchmarks justify it.
-  constexpr int block_m = 64;
-  constexpr int block_n = 64;
-  constexpr int block_k = 128;
-  constexpr int num_stages = 5;
-  constexpr int swizzle = 128;
-  constexpr int gran_k = 128;
-  require_mn_major_scale(params.a_scale, m, k, gran_k, DEEPGEMM_DTYPE_PACKED_UE8M0, "a_scale");
-  require_mn_major_scale(params.b_scale, n, k, gran_k, DEEPGEMM_DTYPE_PACKED_UE8M0, "b_scale");
+// Dense NT subset of SGLang's SM120ArchSpec. Both FP8 and mixed FP8/MXFP4
+// use one byte per logical element in shared memory (FP4 is unpacked by TMA).
+constexpr int kSm120SmemCapacity = 101376;
+constexpr int kSm120MaxStages = 16;
+constexpr int kSm120BarrierBytes = kSm120MaxStages * 8 * 2;
 
-  const auto tensor_map_a = make_tma_2d_desc(
-      params.a.data, params.a.dtype, k, m, block_k, block_m,
-      as_i32(params.a.stride[0], "a stride(0)"), swizzle);
-  const auto tensor_map_b = make_tma_2d_desc(
-      params.b.data, params.b.dtype, k, n, block_k, block_n,
-      as_i32(params.b.stride[0], "b stride(0)"), swizzle);
-  const auto tensor_map_sfa = make_tma_2d_desc(
-      params.a_scale.data, params.a_scale.dtype,
-      tma_aligned_mn(m, params.a_scale.dtype, "a_scale aligned m"),
-      ceil_div_int(k, gran_k * 4), block_m, 1,
-      tma_aligned_mn(m, params.a_scale.dtype, "a_scale stride"), 0);
-  const auto tensor_map_sfb = make_tma_2d_desc(
-      params.b_scale.data, params.b_scale.dtype,
-      tma_aligned_mn(n, params.b_scale.dtype, "b_scale aligned n"),
-      ceil_div_int(k, gran_k * 4), block_n, 1,
-      tma_aligned_mn(n, params.b_scale.dtype, "b_scale stride"), 0);
-  const auto tensor_map_d = make_tma_2d_desc(
-      params.d.data, params.d.dtype, n, m, block_n, block_m,
-      as_i32(params.d.stride[0], "d stride(0)"), swizzle);
+int sm120_split_k_factor(int m, int n, int k, int num_sms, const GemmLayout& layout, bool allow_split) {
+  if (!allow_split) return 1;
+  const int64_t tiles = static_cast<int64_t>(ceil_div_int(m, layout.block_m)) * ceil_div_int(n, layout.block_n);
+  if (tiles >= num_sms / 2) return 1;
+  const int k_blocks = ceil_div_int(k, layout.block_k);
+  // Four packed scale bytes cover 512 K elements for the FP8 operand.
+  const int sf_tile_blocks = 512 / layout.block_k;
+  const int64_t mn = static_cast<int64_t>(m) * n;
+  constexpr int64_t max_workspace_elements = 32 * 1024 * 1024 / sizeof(float);
+  int split = static_cast<int>(ceil_div_i64(num_sms * 3 / 4, tiles));
+  split = std::min(split, k_blocks / (2 * sf_tile_blocks));
+  split = std::min<int64_t>(split, max_workspace_elements / mn);
+  // Apply the divisibility check after all caps, so no cap can introduce
+  // a split whose start is misaligned to a packed scale tile.
+  while (split > 1 && (k_blocks % split != 0 || (k_blocks / split) % sf_tile_blocks != 0)) --split;
+  return std::max(1, split);
+}
+
+GemmConfig sm120_best_config(int m, int n, int k, int num_sms, bool mixed_fp4,
+                             bool allow_split, LayoutInfo* selected_info) {
+  const bool swap_ab = m <= 16 && !mixed_fp4;
+  if (swap_ab) std::swap(m, n);
+  const bool small_n = n <= 32;
+  std::vector<int> blocks_m{128};
+  if (small_n || m <= 64 ||
+      (m <= 128 && static_cast<int64_t>(ceil_div_int(m, 128)) * ceil_div_int(n, 64) < num_sms / 8))
+    blocks_m.push_back(64);
+  std::vector<int> blocks_n = small_n ? std::vector<int>{16} : std::vector<int>{64, 128};
+  if (small_n && n > 16) blocks_n.push_back(32);
+  std::vector<int> blocks_k{128};
+  if (!mixed_fp4 && m >= 2048) blocks_k.insert(blocks_k.begin(), 64);
+
+  GemmConfig best;
+  LayoutInfo best_info;
+  bool found = false;
+  for (int bm : blocks_m) for (int bk : blocks_k) for (int bn : blocks_n) {
+    GemmConfig cfg;
+    cfg.layout = {swap_ab, bm, bn, bk, 1, 1};
+    auto& storage = cfg.storage;
+    storage.load_block_m = bm;
+    storage.load_block_n = bn;
+    storage.store_block_m = bm;
+    storage.store_block_n = bn;
+    storage.swizzle_a_mode = bk;
+    storage.swizzle_b_mode = bk;
+    storage.swizzle_cd_mode = !swap_ab && bn >= 64 ? 128 : 0;
+    const int per_stage = (bm + bn) * bk + align_int(bm * 4, 128) + align_int(bn * 4, 128);
+    const auto stages = [&](int store_m) {
+      const int d_bytes = storage.swizzle_cd_mode ? store_m * bn * 2 : 0;
+      return std::min(kSm120MaxStages, (kSm120SmemCapacity - kSm120BarrierBytes - d_bytes) / per_stage);
+    };
+    if (storage.swizzle_cd_mode && bm > 64 && stages(64) > stages(bm))
+      storage.store_block_m = 64;
+    cfg.pipeline.num_stages = stages(storage.store_block_m);
+    if (cfg.pipeline.num_stages < 2) continue;
+    cfg.pipeline.smem_size = kSm120BarrierBytes + cfg.pipeline.num_stages * per_stage +
+        (storage.swizzle_cd_mode ? storage.store_block_m * bn * 2 : 0);
+    cfg.launch.num_threads = 384;
+    cfg.launch.num_tma_threads = 128;
+    cfg.launch.num_math_threads = 256;
+    cfg.split_k = sm120_split_k_factor(m, n, k, num_sms, cfg.layout, allow_split);
+    const int64_t tiles = static_cast<int64_t>(ceil_div_int(m, bm)) * ceil_div_int(n, bn);
+    const int waves = as_i32(ceil_div_i64(tiles * cfg.split_k, num_sms), "SM120 waves");
+    const double tma_per_kb = per_stage * 0.07 + 120.0 / std::sqrt(cfg.pipeline.num_stages);
+    const double cycles = waves * (ceil_div_int(k, bk) / cfg.split_k * tma_per_kb + 2000) +
+        (cfg.split_k > 1 ? 5000.0 + 0.01 * m * static_cast<double>(n) : 0.0);
+    LayoutInfo info{waves, static_cast<int>((tiles - 1) % num_sms + 1), cycles, cfg.layout};
+    const bool tie = found && cycles >= best_info.num_cycles * 0.95 && cycles <= best_info.num_cycles * 1.05;
+    if (!found || cycles < best_info.num_cycles * 0.95 ||
+        (tie && (bn != best.layout.block_n ? bn > best.layout.block_n :
+                 bk != best.layout.block_k ? bk < best.layout.block_k :
+                 bm != best.layout.block_m ? bm > best.layout.block_m : cycles < best_info.num_cycles))) {
+      best = cfg;
+      best_info = info;
+      found = true;
+    }
+  }
+  if (!found) throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "no SM120 dense GEMM heuristic candidates");
+  if (selected_info) *selected_info = best_info;
+  return best;
+}
+
+uint64_t sm120_workspace_elements(int m, int n, const GemmConfig& config) {
+  return config.split_k > 1 ? static_cast<uint64_t>(m) * n * config.split_k : 0;
+}
+
+void launch_sm120_fp8_fp4_gemm_nt(
+    const deepgemm_fp8_gemm_nt_params_t& params, int m, int n, int k, int num_sms,
+    float* workspace, uint64_t workspace_elements) {
+  const bool mixed_fp4 = params.b.dtype == DEEPGEMM_DTYPE_PACKED_FP4_E2M1;
+  const int gran_k_b = mixed_fp4 ? 32 : 128;
+  require_mn_major_scale(params.a_scale, m, k, 128, DEEPGEMM_DTYPE_PACKED_UE8M0, "a_scale");
+  require_mn_major_scale(params.b_scale, n, k, gran_k_b, DEEPGEMM_DTYPE_PACKED_UE8M0, "b_scale");
+  LayoutInfo info;
+  const auto cfg = sm120_best_config(m, n, k, num_sms, mixed_fp4, workspace != nullptr, &info);
+  if (cfg.split_k > 1 && reinterpret_cast<uintptr_t>(workspace) % alignof(float) != 0)
+    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "SM120 split-K workspace must be float-aligned");
+  if (sm120_workspace_elements(m, n, cfg) > workspace_elements)
+    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "SM120 split-K workspace too small");
+  print_gemm_config_once(mixed_fp4 ? "SM120 FP8/FP4" : "SM120", m, n, k, num_sms, cfg, info);
+  const bool swap = cfg.layout.swap_ab;
+  const auto& a = swap ? params.b : params.a;
+  const auto& b = swap ? params.a : params.b;
+  const auto& sa = swap ? params.b_scale : params.a_scale;
+  const auto& sb = swap ? params.a_scale : params.b_scale;
+  const int original_m = m, original_n = n;
+  if (swap) std::swap(m, n);
+  const auto& l = cfg.layout;
+  const auto& s = cfg.storage;
+  const auto tensor_map_a = make_tma_2d_desc(a.data, a.dtype, k, m, l.block_k, l.block_m,
+      as_i32(a.stride[0], "a stride"), s.swizzle_a_mode);
+  const auto tensor_map_b = make_tma_2d_desc(b.data, b.dtype, k, n, l.block_k, l.block_n,
+      as_i32(b.stride[0], "b stride"), s.swizzle_b_mode);
+  const auto scale_map = [&](const deepgemm_tensor_t& scale, int mn, int gran, int block) {
+    const int aligned = tma_aligned_mn(mn, scale.dtype, "scale aligned mn");
+    return make_tma_2d_desc(scale.data, scale.dtype, aligned, ceil_div_int(k, gran * 4),
+        block, 1, aligned, 0);
+  };
+  const auto tensor_map_sfa = scale_map(sa, m, 128, l.block_m);
+  const auto tensor_map_sfb = scale_map(sb, n, gran_k_b, l.block_n);
+  // Even direct-store kernels prefetch this descriptor. Describe the real
+  // output allocation, including when the logical operands were swapped.
+  const auto tensor_map_d = make_tma_2d_desc(params.d.data, params.d.dtype, original_n, original_m,
+      l.block_n, s.store_block_m, original_n, s.swizzle_cd_mode);
 
   std::ostringstream code;
   code << "#include <deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh>\n"
        << "using namespace deep_gemm;\n"
        << "static void __instantiate_kernel() {\n"
        << "  auto ptr = reinterpret_cast<void*>(&sm120_fp8_fp4_gemm_1d1d_impl<\n"
-       << "    0, " << n << ", " << k << ", 128, 128, 1,\n"
-       << "    " << block_m << ", " << block_n << ", " << block_k << ",\n"
-       << "    128, 128, 128, " << num_stages << ", 128, 256, " << num_sms << ",\n"
-       << "    GemmType::Normal, false, cutlass::bfloat16_t>);\n"
-       << "}\n";
-  const auto runtime = build_kernel("sm120_fp8_gemm_1d1d", code.str());
+       << "    0, " << n << ", " << k << ", 128, " << gran_k_b << ", 1,\n"
+       << "    " << l.block_m << ", " << l.block_n << ", " << l.block_k << ",\n"
+       << "    " << s.swizzle_a_mode << ", " << s.swizzle_b_mode << ", " << s.swizzle_cd_mode << ", "
+       << cfg.pipeline.num_stages << ", 128, 256, " << num_sms << ",\n"
+       << "    GemmType::Normal, false, cutlass::bfloat16_t, false, "
+       << (mixed_fp4 ? "true" : "false") << ", false, true, false, "
+       << s.store_block_m << ", " << cfg.split_k << ">);\n}\n";
+  const auto runtime = build_kernel(mixed_fp4 ? "sm120_fp8_fp4_gemm_1d1d" : "sm120_fp8_gemm_1d1d", code.str());
+  std::shared_ptr<KernelRuntime> reduce;
+  if (cfg.split_k > 1) {
+    std::ostringstream reduction_code;
+    reduction_code << "#include <deep_gemm/impls/sm120_split_k_reduce.cuh>\n"
+        << "using namespace deep_gemm;\nstatic void __instantiate_kernel() {\n"
+        << "  auto ptr = reinterpret_cast<void*>(&sm120_split_k_reduce_impl<cutlass::bfloat16_t, "
+        << cfg.split_k << ">);\n}\n";
+    reduce = build_kernel("sm120_split_k_reduce", reduction_code.str());
+  }
   LaunchArgs launch_args;
   launch_args.grid_x = num_sms;
   launch_args.num_threads = 384;
-  launch_args.smem_size = block_m * block_n * 2 +
-      num_stages * ((block_m + block_n) * block_k + (block_m + block_n) * 4) + 256;
+  launch_args.smem_size = cfg.pipeline.smem_size;
   launch_args.enable_pdl = pdl_enabled();
 
   auto* d = params.d.data;
@@ -1091,13 +1201,23 @@ void launch_sm120_fp8_gemm_nt(
   const auto shape_m = static_cast<uint32_t>(m);
   const auto shape_n = static_cast<uint32_t>(n);
   const auto shape_k = static_cast<uint32_t>(k);
-  const auto stride_d = static_cast<uint32_t>(params.d.stride[0]);
+  const uint32_t stride_m = swap ? 1 : original_n;
+  const uint32_t stride_n = swap ? original_n : 0;
   const uint32_t zero = 0;
-  launch_kernel(
-      runtime, reinterpret_cast<CUstream>(params.stream), launch_args,
-      d, null, null, null, null, null, null,
-      shape_m, shape_n, shape_k, stride_d, zero, zero,
+  const auto stream = reinterpret_cast<CUstream>(params.stream);
+  launch_kernel(runtime, stream, launch_args, d, null, null, null, null, null,
+      cfg.split_k > 1 ? workspace : nullptr, shape_m, shape_n, shape_k, stride_m, stride_n, zero,
       tensor_map_a, tensor_map_b, tensor_map_sfa, tensor_map_sfb, tensor_map_d);
+  if (reduce) {
+    LaunchArgs reduction_args;
+    reduction_args.grid_x = as_i32(ceil_div_i64(static_cast<int64_t>(m) * n, 256), "SM120 split-K grid");
+    reduction_args.num_threads = 256;
+    reduction_args.enable_pdl = pdl_enabled();
+    const int reduce_stride_m = stride_m;
+    const int reduce_stride_n = swap ? original_n : 1;
+    launch_kernel(reduce, stream, reduction_args, d, workspace, shape_m, shape_n,
+        reduce_stride_m, reduce_stride_n);
+  }
 }
 
 }  // namespace
@@ -1249,8 +1369,28 @@ void launch_fp8_gemm_transform_scale(
       m_alignment);
 }
 
+uint64_t fp8_fp4_gemm_nt_workspace_elements(int64_t m, int64_t n, int64_t k, deepgemm_dtype_t b_dtype) {
+  if (m <= 0 || n <= 0 || k <= 0 || n % 8 != 0 ||
+      (b_dtype != DEEPGEMM_DTYPE_FP8_E4M3 && b_dtype != DEEPGEMM_DTYPE_PACKED_FP4_E2M1))
+    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "invalid dense GEMM workspace dimensions or dtype");
+  const bool mixed_fp4 = b_dtype == DEEPGEMM_DTYPE_PACKED_FP4_E2M1;
+  if (mixed_fp4 && k % 128 != 0)
+    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "mixed FP8/FP4 GEMM requires K divisible by 128");
+  const auto device = current_device_info();
+  if (device.major == 9 || device.major == 10) {
+    if (mixed_fp4 && device.major == 9)
+      throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, "mixed FP8/FP4 GEMM requires Blackwell");
+    return 0;
+  }
+  if (device.major != 12 || (device.minor != 0 && device.minor != 1))
+    throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, "dense GEMM workspace requires SM90, SM100 or SM12x");
+  const int mi = as_i32(m, "m"), ni = as_i32(n, "n"), ki = as_i32(k, "k");
+  return sm120_workspace_elements(mi, ni, sm120_best_config(mi, ni, ki, effective_num_sms(),
+      mixed_fp4, true, nullptr));
+}
+
 void launch_fp8_gemm_nt(
-    const deepgemm_fp8_gemm_nt_params_t& params) {
+    const deepgemm_fp8_gemm_nt_params_t& params, float* workspace, uint64_t workspace_elements) {
   int64_t m_i64 = 0;
   int64_t n_i64 = 0;
   int64_t k_i64 = 0;
@@ -1262,6 +1402,8 @@ void launch_fp8_gemm_nt(
 
   const auto device = current_device_info();
   if (device.major == 9) {
+    if (params.b.dtype == DEEPGEMM_DTYPE_PACKED_FP4_E2M1)
+      throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, "mixed FP8/FP4 GEMM requires Blackwell");
     launch_sm90_fp8_gemm_nt(params, m, n, k, num_sms);
     return;
   }
@@ -1271,7 +1413,7 @@ void launch_fp8_gemm_nt(
   }
 
   if (device.major == 12 && (device.minor == 0 || device.minor == 1)) {
-    launch_sm120_fp8_gemm_nt(params, m, n, k, num_sms);
+    launch_sm120_fp8_fp4_gemm_nt(params, m, n, k, num_sms, workspace, workspace_elements);
     return;
   }
 

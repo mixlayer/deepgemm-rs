@@ -247,6 +247,14 @@ deepgemm_status_t deepgemm_fp8_gemm_nt(
   const deepgemm_fp8_gemm_nt_params_t* params
 );
 
+// Number of FP32 scratch elements needed for the selected dense GEMM configuration.
+deepgemm_status_t deepgemm_fp8_fp4_gemm_nt_workspace_elements(
+    int64_t m, int64_t n, int64_t k, deepgemm_dtype_t b_dtype, uint64_t* out);
+
+// Optional caller-owned FP32 workspace, live until the stream completes.
+deepgemm_status_t deepgemm_fp8_fp4_gemm_nt(
+    const deepgemm_fp8_gemm_nt_params_t* params, float* workspace, uint64_t workspace_elements);
+
 #ifdef __cplusplus
 }
 #endif

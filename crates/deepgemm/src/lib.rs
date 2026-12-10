@@ -23,7 +23,8 @@ pub use dtype::DType;
 pub use error::{Error, Result};
 pub use gemm::{
     Fp8GemmNtLaunch, Fp8GemmNtSpec, Fp8GemmScaleTransformLaunch, Fp8GemmScaleTransformSpec,
-    fp8_gemm_nt, fp8_gemm_nt_output_layout, fp8_gemm_scale_layout, fp8_gemm_transform_scale,
+    fp8_fp4_gemm_nt, fp8_fp4_gemm_nt_workspace_elements, fp8_gemm_nt, fp8_gemm_nt_output_layout,
+    fp8_gemm_scale_layout, fp8_gemm_transform_scale,
 };
 pub use mqa::{
     MqaLogitsLaunch, MqaLogitsSpec, PagedMqaLogitsLaunch, PagedMqaLogitsMetadataLaunch,

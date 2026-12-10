@@ -454,7 +454,22 @@ extern "C" deepgemm_status_t deepgemm_fp8_gemm_nt(
   if (params == nullptr) {
     return set_error(DEEPGEMM_STATUS_INVALID_ARGUMENT, "FP8 GEMM params must not be null");
   }
+  if (params->b.dtype != DEEPGEMM_DTYPE_FP8_E4M3)
+    return set_error(DEEPGEMM_STATUS_INVALID_ARGUMENT, "FP8 GEMM requires FP8 b; use fp8_fp4_gemm_nt for packed FP4 weights");
   return ffi_call([&]() {
     deepgemm_rs::launch_fp8_gemm_nt(*params);
   });
+}
+
+extern "C" deepgemm_status_t deepgemm_fp8_fp4_gemm_nt_workspace_elements(
+    int64_t m, int64_t n, int64_t k, deepgemm_dtype_t b_dtype, uint64_t* out) {
+  if (!out) return set_error(DEEPGEMM_STATUS_INVALID_ARGUMENT, "GEMM workspace output must not be null");
+  return ffi_call([&]() { *out = deepgemm_rs::fp8_fp4_gemm_nt_workspace_elements(m, n, k, b_dtype); });
+}
+
+extern "C" deepgemm_status_t deepgemm_fp8_fp4_gemm_nt(
+    const deepgemm_fp8_gemm_nt_params_t* params, float* workspace, uint64_t workspace_elements) {
+  if (!params || (!workspace && workspace_elements != 0))
+    return set_error(DEEPGEMM_STATUS_INVALID_ARGUMENT, "invalid dense GEMM params or workspace");
+  return ffi_call([&]() { deepgemm_rs::launch_fp8_gemm_nt(*params, workspace, workspace_elements); });
 }

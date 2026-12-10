@@ -102,6 +102,39 @@ pub fn fp8_gemm_nt(a: &Tensor, a_scale: &Tensor, b: &Tensor, b_scale: &Tensor) -
     fp8_gemm_nt_prepared_scales(a, &a_scale_transformed, b, &b_scale_tensor)
 }
 
+/// Computes FP8 activations × packed MXFP4 weights with raw FP32 scales.
+/// A: FP8 [m,k], scales [m,k/128]; B: packed E2M1 U8 [n,k/2],
+/// scales [n,k/32]. Scales must be positive UE8M0-compatible powers of two.
+pub fn fp8_fp4_gemm_nt(
+    a: &Tensor,
+    a_scale: &Tensor,
+    b: &Tensor,
+    b_scale: &Tensor,
+) -> Result<Tensor> {
+    validate_devices(a, a_scale, b, b_scale)?;
+    ensure_dtype(a, CandleDType::F8E4M3, "a")?;
+    ensure_dtype(b, CandleDType::U8, "b")?;
+    let (m, k) = a.dims2()?;
+    let (n, packed_k) = b.dims2()?;
+    if k % 128 != 0 || packed_k != k / 2 {
+        return invalid_arg("packed FP4 b must be [n, k/2] with k divisible by 128");
+    }
+    let (_, device_id) = stream_and_device_id(a)?;
+    let info = deepgemm::device_info()?;
+    if info.device != device_id {
+        return invalid_arg(format!(
+            "a is on CUDA device {device_id}, but DeepGEMM current device is {}",
+            info.device
+        ));
+    }
+    if info.arch()? == Arch::Sm90 {
+        return invalid_arg("mixed FP8/FP4 GEMM requires Blackwell");
+    }
+    let a_scale = prepare_fp8_gemm_scale(a_scale, m, k, 1, 128, DeepGemmDType::PackedUe8M0)?;
+    let b_scale = prepare_fp8_gemm_scale(b_scale, n, k, 1, 32, DeepGemmDType::PackedUe8M0)?;
+    fp8_fp4_gemm_nt_prepared_scales(a, &a_scale, b, &b_scale)
+}
+
 /// Transforms raw F32 FP8 scales into a DeepGEMM architecture-native layout.
 ///
 /// Tensor contract:
@@ -167,13 +200,36 @@ pub fn fp8_gemm_nt_prepared_scales(
     b: &Tensor,
     b_scale: &Tensor,
 ) -> Result<Tensor> {
+    ensure_dtype(b, CandleDType::F8E4M3, "b")?;
+    dense_gemm_nt_prepared_scales(a, a_scale, b, b_scale, DeepGemmDType::Fp8E4M3)
+}
+
+/// Computes FP8 × packed MXFP4 GEMM with already prepared UE8M0 scales.
+/// Prepare A scales with K granularity 128 and B scales with granularity 32.
+pub fn fp8_fp4_gemm_nt_prepared_scales(
+    a: &Tensor,
+    a_scale: &Tensor,
+    b: &Tensor,
+    b_scale: &Tensor,
+) -> Result<Tensor> {
+    ensure_dtype(b, CandleDType::U8, "b")?;
+    dense_gemm_nt_prepared_scales(a, a_scale, b, b_scale, DeepGemmDType::PackedFp4E2M1)
+}
+
+fn dense_gemm_nt_prepared_scales(
+    a: &Tensor,
+    a_scale: &Tensor,
+    b: &Tensor,
+    b_scale: &Tensor,
+    b_dtype: DeepGemmDType,
+) -> Result<Tensor> {
     validate_devices(a, a_scale, b, b_scale)?;
     ensure_rank(a, 2, "a")?;
     ensure_rank(a_scale, 2, "a_scale")?;
     ensure_rank(b, 2, "b")?;
     ensure_rank(b_scale, 2, "b_scale")?;
     ensure_dtype(a, CandleDType::F8E4M3, "a")?;
-    ensure_dtype(b, CandleDType::F8E4M3, "b")?;
+    ensure_dtype(b, candle_dtype_for_deepgemm(b_dtype), "b")?;
 
     let (stream, device_id) = stream_and_device_id(a)?;
     let device_info = deepgemm::device_info()?;
@@ -199,14 +255,10 @@ pub fn fp8_gemm_nt_prepared_scales(
 
     let a_spec = tensor_spec(a, DeepGemmDType::Fp8E4M3, "a")?;
     let a_scale_spec = tensor_spec(a_scale, scale_dtype, "a_scale")?;
-    let b_spec = tensor_spec(b, DeepGemmDType::Fp8E4M3, "b")?;
+    let b_spec = tensor_spec(b, b_dtype, "b")?;
     let b_scale_spec = tensor_spec(b_scale, scale_dtype, "b_scale")?;
     let m = a_spec.shape[0];
-    let k = a_spec.shape[1];
     let n = b_spec.shape[0];
-    if b_spec.shape[1] != k {
-        return invalid_arg("b shape must be [n, k] with the same k as a");
-    }
 
     let d_spec = TensorSpec {
         dtype: DeepGemmDType::BF16,
@@ -224,6 +276,14 @@ pub fn fp8_gemm_nt_prepared_scales(
         d: d_spec,
     };
     let d_layout = deepgemm::fp8_gemm_nt_output_layout(&launch_spec, arch)?;
+    let workspace_elements = deepgemm::fp8_fp4_gemm_nt_workspace_elements(&launch_spec)?;
+    let workspace = if workspace_elements > 0 {
+        // SAFETY: the split-K kernel writes all used scratch elements on the
+        // launch stream before reduction. Scratch is never returned to the caller.
+        Some(unsafe { Tensor::empty(workspace_elements, CandleDType::F32, a.device())? })
+    } else {
+        None
+    };
     let d = Tensor::zeros(
         (d_layout.allocation_shape[0], d_layout.allocation_shape[1]),
         CandleDType::BF16,
@@ -251,7 +311,7 @@ pub fn fp8_gemm_nt_prepared_scales(
         let (b_storage, b_layout) = b.storage_and_layout();
         let b_ptr = tensor_ptr_by_dtype(
             &b_storage,
-            CandleDType::F8E4M3,
+            candle_dtype_for_deepgemm(b_dtype),
             b_layout.start_offset(),
             &stream,
             "b",
@@ -288,7 +348,22 @@ pub fn fp8_gemm_nt_prepared_scales(
 
         // SAFETY: all pointers come from live Candle CUDA tensors on the launch stream,
         // and specs were validated by the DeepGEMM layout path before launch.
-        unsafe { deepgemm::fp8_gemm_nt(&launch)? };
+        let workspace_storage = workspace.as_ref().map(Tensor::storage_and_layout);
+        let workspace_ptr = match &workspace_storage {
+            Some((storage, layout)) => Some(tensor_ptr_by_dtype(
+                storage,
+                CandleDType::F32,
+                layout.start_offset(),
+                &stream,
+                "workspace",
+            )?),
+            None => None,
+        };
+        let workspace_arg = workspace_ptr.as_ref().map(|ptr| TensorOut {
+            data: ptr.as_mut_void(),
+            spec: TensorSpec::contiguous(DeepGemmDType::F32, [workspace_elements]),
+        });
+        unsafe { deepgemm::fp8_fp4_gemm_nt(&launch, workspace_arg)? };
     }
 
     Ok(d)
@@ -539,17 +614,23 @@ mod tests {
         if deepgemm::device_info()?.arch()? != Arch::Sm120 {
             return Ok(());
         }
-        for (m, n, k) in [(3, 72, 384), (129, 136, 640)] {
+        for (m, n, k) in [
+            (1, 8, 128),
+            (7, 24, 144),
+            (3, 72, 384),
+            (129, 136, 640),
+            (2048, 64, 256),
+        ] {
             let one = float8::F8E4M3::from_f32(1.0);
             let a = Tensor::from_vec(vec![one; m * k], (m, k), &device)?;
             let b = Tensor::from_vec(vec![one; n * k], (n, k), &device)?;
-            let scale_cols = k / 128;
+            let scale_cols = k.div_ceil(128);
             let scales: Vec<f32> = (0..scale_cols)
                 .map(|i| if i % 2 == 0 { 1.0 } else { 2.0 })
                 .collect();
             let a_scale = Tensor::from_vec(scales.repeat(m), (m, scale_cols), &device)?;
             let b_scale = Tensor::ones((n.div_ceil(128), scale_cols), CandleDType::F32, &device)?;
-            let expected = scales.iter().sum::<f32>() * 128.0;
+            let expected: f32 = (0..k).map(|kk| scales[kk / 128]).sum();
             let output = fp8_gemm_nt(&a, &a_scale, &b, &b_scale)?;
             assert_eq!(output.dims(), &[m, n]);
             assert!(
@@ -560,6 +641,165 @@ mod tests {
                     .flatten()
                     .all(|value| *value == expected)
             );
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires CUDA Blackwell and the DeepGEMM JIT toolchain"]
+    fn dense_fp8_mxfp4_gemm_numerical() -> Result<()> {
+        let Some(device) = cuda_device_or_skip() else {
+            return Ok(());
+        };
+        init_deepgemm()?;
+        let arch = deepgemm::device_info()?.arch()?;
+        if arch == Arch::Sm90 {
+            return Ok(());
+        }
+        // Include tails and a long-K case that exercises split-K on SM12x.
+        for (m, n, k) in [(3usize, 72usize, 384usize), (17, 136, 640), (3, 64, 4096)] {
+            let values_a: Vec<f32> = (0..m * k).map(|i| (i % 5) as f32 - 2.0).collect();
+            let values_b: Vec<u8> = (0..n * k / 2)
+                .map(|i| if i % 3 == 0 { 0x42 } else { 0xa2 })
+                .collect();
+            let a = Tensor::from_vec(
+                values_a
+                    .iter()
+                    .map(|x| float8::F8E4M3::from_f32(*x))
+                    .collect(),
+                (m, k),
+                &device,
+            )?;
+            let b = Tensor::from_vec(values_b.clone(), (n, k / 2), &device)?;
+            let scales_a: Vec<f32> = (0..m * k / 128)
+                .map(|i| if i % 2 == 0 { 1.0 } else { 2.0 })
+                .collect();
+            let scales_b: Vec<f32> = (0..n * k / 32)
+                .map(|i| if i % 3 == 0 { 0.5 } else { 1.0 })
+                .collect();
+            let a_scale = Tensor::from_vec(scales_a.clone(), (m, k / 128), &device)?;
+            let b_scale = Tensor::from_vec(scales_b.clone(), (n, k / 32), &device)?;
+            let out = fp8_fp4_gemm_nt(&a, &a_scale, &b, &b_scale)?
+                .to_dtype(CandleDType::F32)?
+                .to_vec2::<f32>()?;
+            for row in 0..m {
+                for col in 0..n {
+                    let mut expected = 0.0;
+                    for kk in 0..k {
+                        let packed = values_b[col * k / 2 + kk / 2];
+                        let nibble = if kk % 2 == 0 {
+                            packed & 15
+                        } else {
+                            packed >> 4
+                        };
+                        let b_val = match nibble {
+                            2 => 1.0,
+                            4 => 2.0,
+                            10 => -1.0,
+                            _ => unreachable!(),
+                        };
+                        expected += values_a[row * k + kk]
+                            * scales_a[row * k / 128 + kk / 128]
+                            * b_val
+                            * scales_b[col * k / 32 + kk / 32];
+                    }
+                    let expected = half::bf16::from_f32(expected).to_f32();
+                    assert_eq!(
+                        out[row][col], expected,
+                        "mixed GEMM {m}x{n}x{k} at {row},{col}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA SM12x and the DeepGEMM JIT toolchain"]
+    fn sm120_gemm_split_k_numerical() -> Result<()> {
+        let Some(device) = cuda_device_or_skip() else {
+            return Ok(());
+        };
+        init_deepgemm()?;
+        if deepgemm::device_info()?.arch()? != Arch::Sm120 {
+            return Ok(());
+        }
+        let (m, n, k) = (3usize, 128usize, 4096usize);
+        let spec = Fp8GemmNtSpec {
+            a: TensorSpec::contiguous(DeepGemmDType::Fp8E4M3, [m, k]),
+            b: TensorSpec::contiguous(DeepGemmDType::Fp8E4M3, [n, k]),
+            a_scale: deepgemm::fp8_gemm_scale_layout(m, k, 128, DeepGemmDType::PackedUe8M0)?
+                .logical_spec(),
+            b_scale: deepgemm::fp8_gemm_scale_layout(n, k, 128, DeepGemmDType::PackedUe8M0)?
+                .logical_spec(),
+            d: TensorSpec::contiguous(DeepGemmDType::BF16, [m, n]),
+        };
+        let scratch = deepgemm::fp8_fp4_gemm_nt_workspace_elements(&spec)?;
+        assert!(scratch > 0, "long-K decode should choose split-K");
+        let a_values: Vec<f32> = (0..m * k).map(|i| (i % 5) as f32 - 2.0).collect();
+        let b_values: Vec<f32> = (0..n * k).map(|i| (i % 7) as f32 - 3.0).collect();
+        let scales: Vec<f32> = (0..m * k / 128)
+            .map(|i| if i % 2 == 0 { 1.0 } else { 2.0 })
+            .collect();
+        let a = Tensor::from_vec(
+            a_values
+                .iter()
+                .map(|v| float8::F8E4M3::from_f32(*v))
+                .collect(),
+            (m, k),
+            &device,
+        )?;
+        let b = Tensor::from_vec(
+            b_values
+                .iter()
+                .map(|v| float8::F8E4M3::from_f32(*v))
+                .collect(),
+            (n, k),
+            &device,
+        )?;
+        let a_scale = Tensor::from_vec(scales.clone(), (m, k / 128), &device)?;
+        let b_scale = Tensor::ones((n / 128, k / 128), CandleDType::F32, &device)?;
+        let out = fp8_gemm_nt(&a, &a_scale, &b, &b_scale)?
+            .to_dtype(CandleDType::F32)?
+            .to_vec2::<f32>()?;
+        for row in 0..m {
+            for col in 0..n {
+                let expected: f32 = (0..k)
+                    .map(|kk| {
+                        a_values[row * k + kk]
+                            * b_values[col * k + kk]
+                            * scales[row * k / 128 + kk / 128]
+                    })
+                    .sum();
+                assert_eq!(
+                    out[row][col],
+                    half::bf16::from_f32(expected).to_f32(),
+                    "split-K swapped GEMM at {row},{col}"
+                );
+            }
+        }
+        // Warmed kernels and prepared scales should be replayable with scratch
+        // allocated and freed inside the captured stream.
+        use candle::cuda::cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
+        let a_scale = prepare_fp8_gemm_scale(&a_scale, m, k, 1, 128, DeepGemmDType::PackedUe8M0)?;
+        let b_scale = prepare_fp8_gemm_scale(&b_scale, n, k, 128, 128, DeepGemmDType::PackedUe8M0)?;
+        let stream = device.as_cuda_device()?.cuda_stream();
+        stream
+            .synchronize()
+            .map_err(|e| crate::Error::Tensor(e.to_string()))?;
+        stream
+            .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_GLOBAL)
+            .map_err(|e| crate::Error::Tensor(e.to_string()))?;
+        let captured_result = fp8_gemm_nt_prepared_scales(&a, &a_scale, &b, &b_scale);
+        let graph = stream
+            .end_capture(CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
+            .map_err(|e| crate::Error::Tensor(e.to_string()))?
+            .expect("split-K graph must contain kernels");
+        let captured = captured_result?;
+        for _ in 0..2 {
+            graph
+                .launch()
+                .map_err(|e| crate::Error::Tensor(e.to_string()))?;
+            assert_eq!(captured.to_dtype(CandleDType::F32)?.to_vec2::<f32>()?, out);
         }
         Ok(())
     }
