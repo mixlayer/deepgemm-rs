@@ -13,7 +13,7 @@ include = [
     "vendor/DeepGEMM/deep_gemm/include/**",
     "vendor/DeepGEMM/third-party/cutlass/include/**",
     "vendor/DeepGEMM/third-party/cutlass/tools/util/include/**",
-    "vendor/DeepGEMM/third-party/fmt/include/**",
+    "vendor/DeepGEMM/third-party/deep_jit/include/**",
 ]
 
 [dependencies]

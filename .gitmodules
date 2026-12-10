@@ -1,3 +1,3 @@
 [submodule "crates/deepgemm-sys/vendor/DeepGEMM"]
 	path = crates/deepgemm-sys/vendor/DeepGEMM
-	url = https://github.com/deepseek-ai/DeepGEMM.git
+	url = https://github.com/sgl-project/DeepGEMM.git

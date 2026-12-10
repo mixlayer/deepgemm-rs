@@ -42,7 +42,7 @@ pub struct Fp8GemmScaleTransformSpec {
 ///     `[1, aligned_m]`.
 ///   - `b_scale`: raw block scale `F32 [ceil(n / 128), ceil(k / 128)]`,
 ///     row-major contiguous.
-/// - SM100:
+/// - SM100/SM12x:
 ///   - `a_scale`: transformed packed UE8M0 `[m, ceil(k / 512)]`, strides
 ///     `[1, aligned_m]`.
 ///   - `b_scale`: transformed packed UE8M0 `[n, ceil(k / 512)]`, strides
@@ -289,7 +289,7 @@ fn validate_fp8_gemm_nt_spec(spec: &Fp8GemmNtSpec, arch: Arch) -> Result<GemmDim
                 "b_scale",
             )?;
         }
-        Arch::Sm100 => {
+        Arch::Sm100 | Arch::Sm120 => {
             let expected_a_scale =
                 fp8_gemm_scale_layout(m, k, 128, DType::PackedUe8M0)?.logical_spec();
             let expected_b_scale =
@@ -471,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn sm100_spec_accepts_packed_transformed_scales() {
+    fn blackwell_spec_accepts_packed_transformed_scales() {
         let spec = Fp8GemmNtSpec {
             a: TensorSpec::contiguous(DType::Fp8E4M3, [128, 7168]),
             a_scale: fp8_gemm_scale_layout(128, 7168, 128, DType::PackedUe8M0)
@@ -484,5 +484,6 @@ mod tests {
             d: TensorSpec::contiguous(DType::BF16, [128, 2112]),
         };
         assert!(validate_fp8_gemm_nt_spec(&spec, Arch::Sm100).is_ok());
+        assert!(validate_fp8_gemm_nt_spec(&spec, Arch::Sm120).is_ok());
     }
 }

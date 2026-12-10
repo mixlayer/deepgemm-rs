@@ -36,7 +36,7 @@ pub struct PagedMqaLogitsMetadataSpec {
     pub context_lens: TensorSpec<2>,
     /// Optional SM100 varlen indices: `[batch_size]`, `i32`.
     pub indices: Option<TensorSpec<1>>,
-    /// KV page size. SM90 supports `64`; SM100 supports `32` or `64`.
+    /// KV page size. SM90/SM12x support `64`; SM100 supports `32` or `64`.
     pub block_kv: usize,
     /// Number of SMs used by the launch.
     pub num_sms: usize,
@@ -450,6 +450,11 @@ fn validate_paged_metadata_spec(spec: &PagedMqaLogitsMetadataSpec, arch: Arch) -
     let batch_size = spec.context_lens.shape[0];
     let next_n = spec.context_lens.shape[1];
     validate_block_kv(arch, spec.block_kv)?;
+    if arch == Arch::Sm120 && next_n != 1 && next_n != 2 {
+        return Err(Error::InvalidArgument(
+            "SM12x paged MQA requires next_n == 1 or 2".into(),
+        ));
+    }
     require_positive(spec.num_sms, "num_sms")?;
 
     if let Some(indices) = spec.indices {
@@ -553,9 +558,9 @@ fn validate_paged_mqa_logits_spec(spec: &PagedMqaLogitsSpec, arch: Arch) -> Resu
 
     validate_block_kv(arch, block_kv)?;
     require_arch_support(arch, is_fp4, num_heads, head_dim, true)?;
-    if arch == Arch::Sm90 && next_n != 1 && next_n != 2 {
+    if matches!(arch, Arch::Sm90 | Arch::Sm120) && next_n != 1 && next_n != 2 {
         return Err(Error::InvalidArgument(
-            "SM90 paged MQA requires next_n == 1 or 2".into(),
+            "SM90/SM12x paged MQA requires next_n == 1 or 2".into(),
         ));
     }
 
@@ -651,9 +656,9 @@ fn physical_head_dim(logical: usize, is_fp4: bool) -> usize {
 
 fn validate_block_kv(arch: Arch, block_kv: usize) -> Result<()> {
     match arch {
-        Arch::Sm90 if block_kv == 64 => Ok(()),
-        Arch::Sm90 => Err(Error::InvalidArgument(
-            "SM90 paged MQA requires block_kv == 64".into(),
+        Arch::Sm90 | Arch::Sm120 if block_kv == 64 => Ok(()),
+        Arch::Sm90 | Arch::Sm120 => Err(Error::InvalidArgument(
+            "SM90/SM12x paged MQA requires block_kv == 64".into(),
         )),
         Arch::Sm100 if block_kv == 32 || block_kv == 64 => Ok(()),
         Arch::Sm100 => Err(Error::InvalidArgument(
@@ -669,9 +674,9 @@ fn require_arch_support(
     head_dim: usize,
     _paged: bool,
 ) -> Result<()> {
-    if is_fp4 && arch != Arch::Sm100 {
+    if is_fp4 && arch == Arch::Sm90 {
         return Err(Error::UnsupportedArch(
-            "FP4 MQA logits require SM100".into(),
+            "FP4 MQA logits require SM100 or SM12x".into(),
         ));
     }
 
@@ -703,6 +708,18 @@ fn require_arch_support(
             } else if !matches!(head_dim, 32 | 64 | 128) {
                 return Err(Error::InvalidArgument(
                     "SM100 FP8 MQA requires head_dim 32, 64, or 128".into(),
+                ));
+            }
+        }
+        Arch::Sm120 => {
+            if !matches!(num_heads, 16 | 32 | 64) {
+                return Err(Error::InvalidArgument(
+                    "SM12x MQA requires 16, 32, or 64 heads".into(),
+                ));
+            }
+            if is_fp4 && head_dim != 128 || !is_fp4 && !matches!(head_dim, 32 | 64 | 128) {
+                return Err(Error::InvalidArgument(
+                    "SM12x MQA requires FP4 head_dim 128 or FP8 head_dim 32, 64, or 128".into(),
                 ));
             }
         }
@@ -788,5 +805,41 @@ mod tests {
         assert_eq!(layout.logical_shape, [32, 8193]);
         assert_eq!(layout.allocation_shape, [32, 8704]);
         assert_eq!(layout.strides, [8704, 1]);
+    }
+    #[test]
+    fn sm120_fp4_mqa_requires_128_dim_and_fp32_weights() {
+        let mut spec = fp8_mqa_spec();
+        spec.q = TensorSpec::contiguous(DType::PackedFp4E2M1, [2048, 32, 32]);
+        spec.q_scale = Some(TensorSpec::contiguous(DType::PackedUe8M0, [2048, 32]));
+        spec.kv = TensorSpec::contiguous(DType::PackedFp4E2M1, [8192, 32]);
+        spec.kv_scale = TensorSpec::contiguous(DType::PackedUe8M0, [8192]);
+        assert!(mqa_logits_layout(&spec, Arch::Sm120).is_err());
+        spec.q = TensorSpec::contiguous(DType::PackedFp4E2M1, [2048, 32, 64]);
+        spec.kv = TensorSpec::contiguous(DType::PackedFp4E2M1, [8192, 64]);
+        assert!(mqa_logits_layout(&spec, Arch::Sm120).is_ok());
+        spec.weights = TensorSpec::contiguous(DType::BF16, [2048, 32]);
+        spec.logits_dtype = DType::BF16;
+        assert!(mqa_logits_layout(&spec, Arch::Sm120).is_err());
+    }
+
+    #[test]
+    fn sm120_paged_metadata_accepts_only_fixed_64_token_pages() {
+        let mut spec = PagedMqaLogitsMetadataSpec {
+            context_lens: TensorSpec::contiguous(DType::I32, [16, 2]),
+            indices: None,
+            block_kv: 64,
+            num_sms: 48,
+        };
+        assert_eq!(
+            paged_mqa_logits_metadata_layout(&spec, Arch::Sm120)
+                .unwrap()
+                .logical_shape,
+            [49, 2]
+        );
+        spec.block_kv = 32;
+        assert!(paged_mqa_logits_metadata_layout(&spec, Arch::Sm120).is_err());
+        spec.block_kv = 64;
+        spec.context_lens = TensorSpec::contiguous(DType::I32, [16, 3]);
+        assert!(paged_mqa_logits_metadata_layout(&spec, Arch::Sm120).is_err());
     }
 }

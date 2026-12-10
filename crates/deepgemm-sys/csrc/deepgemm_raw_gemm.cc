@@ -2,6 +2,8 @@
 
 #include "deepgemm_raw_runtime.h"
 
+#include <deep_gemm/common/types.cuh>
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstdint>
@@ -334,7 +336,7 @@ std::string transpose_fp32_code(int num_threads, int block_mn, int sf_k) {
       << "using namespace deep_gemm;\n\n"
       << "static void __instantiate_kernel() {\n"
       << "    auto ptr = reinterpret_cast<void*>(&transpose_fp32<\n"
-      << "        " << num_threads << ", " << block_mn << ", " << sf_k << "\n"
+      << "        " << num_threads << ", " << block_mn << ", " << sf_k << ", 128\n"
       << "    >);\n"
       << "};\n";
   return code.str();
@@ -347,7 +349,7 @@ std::string transpose_and_pack_fp32_code(int num_threads, int block_mn, int sf_k
       << "using namespace deep_gemm;\n\n"
       << "static void __instantiate_kernel() {\n"
       << "    auto ptr = reinterpret_cast<void*>(&transpose_and_pack_fp32_into_ue8m0<\n"
-      << "        " << num_threads << ", " << block_mn << ", " << sf_k << ", 1, false\n"
+      << "        " << num_threads << ", " << block_mn << ", " << sf_k << ", 128, 1, false\n"
       << "    >);\n"
       << "};\n";
   return code.str();
@@ -584,7 +586,7 @@ PipelineConfig sm100_pipeline_config(const GemmLayout& layout, const StorageConf
   const int smem_cd = layout.swap_ab
       ? storage.store_block_m * storage.store_block_n * 2 * 2
       : storage.store_block_m * storage.swizzle_cd_mode * 2;
-  const int smem_barriers = kNumMaxStages * 8 * 3 + 2 * 8 * 2 + 8;
+  const int smem_barriers = kNumMaxStages * 8 * 3 + 2 * 8 * 3 + 8;
   const int smem_tmem_ptr = 4;
   const int smem_a_per_stage = storage.load_block_m * layout.block_k;
   const int smem_b_per_stage = storage.load_block_n * layout.block_k;
@@ -768,8 +770,7 @@ std::string sm90_fp8_gemm_1d2d_code(
       << "        " << config.layout.cluster_size() << ", "
       << (config.layout.cluster_n > 1 ? "true" : "false") << ",\n"
       << "        " << num_sms << ", GemmType::Normal,\n"
-      << "        cutlass::bfloat16_t,\n"
-      << "        epilogue::transform::EpilogueIdentity\n"
+      << "        cutlass::bfloat16_t, 128\n"
       << "    >);\n"
       << "};\n";
   (void)m;
@@ -797,7 +798,7 @@ std::string sm100_fp8_gemm_1d1d_code(
       << "        1,\n"
       << "        " << config.storage.swizzle_a_mode << ", "
       << config.storage.swizzle_b_mode << ", " << config.storage.swizzle_cd_mode << ",\n"
-      << "        " << config.pipeline.num_stages << ",\n"
+      << "        " << config.pipeline.num_stages << ", 2,\n"
       << "        " << config.launch.num_non_epilogue_threads << ", "
       << config.launch.num_epilogue_threads << ",\n"
       << "        " << config.layout.cluster_size() << ", "
@@ -806,7 +807,7 @@ std::string sm100_fp8_gemm_1d1d_code(
       << "        " << (config.layout.swap_ab ? "true" : "false") << ", true,\n"
       << "        GemmType::Normal, false,\n"
       << "        cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::bfloat16_t,\n"
-      << "        epilogue::transform::EpilogueIdentity\n"
+      << "        epilogue::operators::Identity\n"
       << "    >);\n"
       << "};\n";
   (void)m;
@@ -1022,11 +1023,81 @@ void launch_sm100_fp8_gemm_nt(
       shape_m_arg,
       shape_n_arg,
       shape_k_arg,
+      deep_gemm::EpilogueOperatorArgs{},
       tensor_map_a,
       tensor_map_b,
       tensor_map_sfa,
       tensor_map_sfb,
       tensor_map_cd);
+}
+
+void launch_sm120_fp8_gemm_nt(
+    const deepgemm_fp8_gemm_nt_params_t& params,
+    int m,
+    int n,
+    int k,
+    int num_sms) {
+  // ponytail: fixed dense tile, no split-K workspace; port SM120's full
+  // shape-dependent heuristics when decode/prefill benchmarks justify it.
+  constexpr int block_m = 64;
+  constexpr int block_n = 64;
+  constexpr int block_k = 128;
+  constexpr int num_stages = 5;
+  constexpr int swizzle = 128;
+  constexpr int gran_k = 128;
+  require_mn_major_scale(params.a_scale, m, k, gran_k, DEEPGEMM_DTYPE_PACKED_UE8M0, "a_scale");
+  require_mn_major_scale(params.b_scale, n, k, gran_k, DEEPGEMM_DTYPE_PACKED_UE8M0, "b_scale");
+
+  const auto tensor_map_a = make_tma_2d_desc(
+      params.a.data, params.a.dtype, k, m, block_k, block_m,
+      as_i32(params.a.stride[0], "a stride(0)"), swizzle);
+  const auto tensor_map_b = make_tma_2d_desc(
+      params.b.data, params.b.dtype, k, n, block_k, block_n,
+      as_i32(params.b.stride[0], "b stride(0)"), swizzle);
+  const auto tensor_map_sfa = make_tma_2d_desc(
+      params.a_scale.data, params.a_scale.dtype,
+      tma_aligned_mn(m, params.a_scale.dtype, "a_scale aligned m"),
+      ceil_div_int(k, gran_k * 4), block_m, 1,
+      tma_aligned_mn(m, params.a_scale.dtype, "a_scale stride"), 0);
+  const auto tensor_map_sfb = make_tma_2d_desc(
+      params.b_scale.data, params.b_scale.dtype,
+      tma_aligned_mn(n, params.b_scale.dtype, "b_scale aligned n"),
+      ceil_div_int(k, gran_k * 4), block_n, 1,
+      tma_aligned_mn(n, params.b_scale.dtype, "b_scale stride"), 0);
+  const auto tensor_map_d = make_tma_2d_desc(
+      params.d.data, params.d.dtype, n, m, block_n, block_m,
+      as_i32(params.d.stride[0], "d stride(0)"), swizzle);
+
+  std::ostringstream code;
+  code << "#include <deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh>\n"
+       << "using namespace deep_gemm;\n"
+       << "static void __instantiate_kernel() {\n"
+       << "  auto ptr = reinterpret_cast<void*>(&sm120_fp8_fp4_gemm_1d1d_impl<\n"
+       << "    0, " << n << ", " << k << ", 128, 128, 1,\n"
+       << "    " << block_m << ", " << block_n << ", " << block_k << ",\n"
+       << "    128, 128, 128, " << num_stages << ", 128, 256, " << num_sms << ",\n"
+       << "    GemmType::Normal, false, cutlass::bfloat16_t>);\n"
+       << "}\n";
+  const auto runtime = build_kernel("sm120_fp8_gemm_1d1d", code.str());
+  LaunchArgs launch_args;
+  launch_args.grid_x = num_sms;
+  launch_args.num_threads = 384;
+  launch_args.smem_size = block_m * block_n * 2 +
+      num_stages * ((block_m + block_n) * block_k + (block_m + block_n) * 4) + 256;
+  launch_args.enable_pdl = pdl_enabled();
+
+  auto* d = params.d.data;
+  void* null = nullptr;
+  const auto shape_m = static_cast<uint32_t>(m);
+  const auto shape_n = static_cast<uint32_t>(n);
+  const auto shape_k = static_cast<uint32_t>(k);
+  const auto stride_d = static_cast<uint32_t>(params.d.stride[0]);
+  const uint32_t zero = 0;
+  launch_kernel(
+      runtime, reinterpret_cast<CUstream>(params.stream), launch_args,
+      d, null, null, null, null, null, null,
+      shape_m, shape_n, shape_k, stride_d, zero, zero,
+      tensor_map_a, tensor_map_b, tensor_map_sfa, tensor_map_sfb, tensor_map_d);
 }
 
 }  // namespace
@@ -1126,13 +1197,13 @@ void launch_fp8_gemm_transform_scale(
     constexpr int block_mn = 64;
     constexpr int num_threads = 512;
     const int smem_size = block_mn *
-        as_i32(sf_k + (1 - (sf_k % 2)), "transpose padded sf_k") *
+        as_i32(sf_k < 128 ? sf_k + (1 - (sf_k % 2)) : 129, "transpose padded sf_k") *
         static_cast<int>(sizeof(float));
     const auto runtime = build_kernel(
         "transpose_fp32",
         transpose_fp32_code(num_threads, block_mn, as_i32(sf_k, "sf_k")));
     LaunchArgs launch_args;
-    launch_args.grid_x = as_i32(ceil_div_i64(mn, block_mn), "transpose grid x");
+    launch_args.grid_x = as_i32(ceil_div_i64(mn, block_mn) * ceil_div_i64(sf_k, 128), "transpose grid x");
     launch_args.grid_y = 1;
     launch_args.num_threads = num_threads;
     launch_args.smem_size = smem_size;
@@ -1152,12 +1223,12 @@ void launch_fp8_gemm_transform_scale(
 
   constexpr int block_mn = 48;
   constexpr int num_threads = 512;
-  const int smem_size = block_mn * as_i32(sf_k, "pack sf_k") * static_cast<int>(sizeof(float));
+  const int smem_size = block_mn * as_i32(sf_k < 128 ? sf_k : 129, "pack sf_k") * static_cast<int>(sizeof(float));
   const auto runtime = build_kernel(
       "transpose_and_pack_fp32_into_ue8m0",
       transpose_and_pack_fp32_code(num_threads, block_mn, as_i32(sf_k, "sf_k")));
   LaunchArgs launch_args;
-  launch_args.grid_x = as_i32(ceil_div_i64(mn, block_mn), "pack grid x");
+  launch_args.grid_x = as_i32(ceil_div_i64(mn, block_mn) * ceil_div_i64(sf_k, 128), "pack grid x");
   launch_args.grid_y = 1;
   launch_args.num_threads = num_threads;
   launch_args.smem_size = smem_size;
@@ -1199,8 +1270,13 @@ void launch_fp8_gemm_nt(
     return;
   }
 
+  if (device.major == 12 && (device.minor == 0 || device.minor == 1)) {
+    launch_sm120_fp8_gemm_nt(params, m, n, k, num_sms);
+    return;
+  }
+
   std::ostringstream message;
-  message << "FP8 GEMM supports SM90 or SM100, got compute capability "
+  message << "FP8 GEMM supports SM90, SM100 or SM12x, got compute capability "
           << device.major << "." << device.minor;
   throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, message.str());
 }

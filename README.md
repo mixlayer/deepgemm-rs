@@ -2,6 +2,8 @@
 
 Work-in-progress Rust and Candle bindings for [DeepSeek DeepGEMM](https://github.com/deepseek-ai/DeepGEMM).
 
+This project bundles [SGLang's DeepGEMM fork](https://github.com/sgl-project/DeepGEMM), pinned to [v0.2.9](https://github.com/sgl-project/DeepGEMM/tree/v0.2.9) (`d66c3ada7739c496c23638f93e0b3b3ec761adf0`). The native binding remains PyTorch-free and uses its own CUDA JIT runtime.
+
 ### Crates
 
 - `crates/deepgemm-sys`: C ABI, C++ runtime shim, DeepGEMM source discovery, CUDA driver/JIT integration.
@@ -55,8 +57,8 @@ The runtime compiler path is discovered from the configured CUDA home. Use `CUDA
 
 Recommended CUDA versions follow upstream DeepGEMM:
 
-- SM90: CUDA 12.3 or newer; CUDA 12.9 or newer is recommended for best performance.
-- SM100: CUDA 12.9 or newer.
+- SM90 and SM100: CUDA 12.9 or newer.
+- SM120 and SM121: CUDA toolkit with support for the `sm_120f` family target (validated with CUDA 13.0).
 
 ## DeepGEMM Source Checkout
 
@@ -72,13 +74,13 @@ Initialize it with nested submodules:
 git submodule update --init --recursive
 ```
 
-To develop against another DeepGEMM checkout:
+To develop against another checkout of the **same compatible SGLang DeepGEMM revision**:
 
 ```bash
 DEEPGEMM_ROOT=/path/to/DeepGEMM cargo check --workspace
 ```
 
-The build script validates that the checkout contains DeepGEMM headers plus nested CUTLASS and `{fmt}` submodules.
+The build script validates the required DeepGEMM headers plus nested CUTLASS and DeepJIT submodules. The runtime source tree must match the build-time kernel ABI. Clear the JIT cache or use a fresh `DG_JIT_CACHE_DIR` when experimenting with modified headers. The new release uses a different cache key from the old DeepSeek pin.
 
 ## Runtime Controls
 
@@ -117,18 +119,18 @@ This layer accepts Candle CUDA tensors, extracts stream-safe CUDA pointers, maps
 
 ## Kernel Status
 
-| Kernel surface | SM90 | SM100 | Rust safe API | Candle API | Notes |
-| --- | --- | --- | --- | --- | --- |
-| `fp8_fp4_mqa_logits` FP8 | Implemented, smoke-tested on GH200 | Implemented, needs SM100 hardware validation | Yes | Yes | Non-paged MQA logits |
-| `fp8_fp4_mqa_logits` FP4 | Rejected | Implemented, needs SM100 hardware validation | Yes | Yes | FP4 requires `q_scale` and packed UE8M0 scales |
-| `get_paged_mqa_logits_metadata` | Implemented, smoke-tested on GH200 | Implemented, needs SM100 hardware validation | Yes | Yes | Candle API exposes this as `paged_mqa_logits_plan` |
-| `fp8_fp4_paged_mqa_logits` FP8 | Implemented, smoke-tested on GH200 | Implemented, needs SM100 hardware validation | Yes | Yes | Paged decode/indexer logits |
-| `fp8_fp4_paged_mqa_logits` FP4 | Rejected | Implemented, needs SM100 hardware validation | Yes | Yes | Requires SM100 |
-| Other DeepGEMM GEMMs | Planned | Planned | No | No | Not in current binding scope |
-| Mega MoE | Planned | Planned | No | No | Requires additional symmetric-memory and multi-rank work |
-| HyperConnection | Planned | Planned | No | No | Not in current binding scope |
+| Kernel surface | SM90 | SM100 | SM120/SM121 | Notes |
+| --- | --- | --- | --- | --- |
+| Dense FP8 GEMM NT | Implemented | Implemented | Implemented | SM100/SM12x use packed UE8M0 scales |
+| Dense FP8 MQA logits | Implemented | Implemented | Implemented | Legacy attention contract |
+| Dense FP4 MQA logits | Rejected | Implemented | Implemented | SM12x requires head dimension 128 |
+| Paged MQA metadata | Implemented | Implemented | Implemented | SM12x uses 64-token pages, fixed `next_n` of 1 or 2 |
+| Paged FP8 MQA logits | Implemented | Implemented | Implemented | Matching legacy metadata and logits kernels |
+| Paged FP4 MQA logits | Rejected | Implemented | Implemented | SM12x requires head dimension 128 |
+| Other GEMMs, Mega MoE, HyperConnection | Not bound | Not bound | Not bound | Available upstream where supported |
 
-Smoke-tested means a native CUDA launch completed on the available SM90 GH200 development machine. Numerical reference tests are still planned.
+All implemented operations are exposed through the safe Rust and Candle APIs.
+SM12x dense and paged MQA support 16, 32, or 64 heads, FP32 weights, and FP32 or BF16 logits. FP8 head dimensions are 32, 64, or 128. SM12x paged MQA currently supports fixed-length requests only. The SM12x dense GEMM path uses a fixed 64×64×128 tile without split-K; the fork's full performance heuristics are not yet ported.
 
 ## Development
 
@@ -138,6 +140,8 @@ Common checks:
 cargo fmt --all --check
 cargo check --workspace
 cargo test --workspace
+# Numerical GPU tests (run serially; requires CUDA and nvcc)
+cargo test -p candle-deepgemm -- --ignored --test-threads=1
 ```
 
 Useful environment variables:

@@ -28,7 +28,7 @@ use crate::{
 /// - `b_scale`:
 ///   - SM90: `F32 [ceil(n / 128), ceil(k / 128)]`, row-major contiguous
 ///     raw block scales.
-///   - SM100: UE8M0-compatible row-major F32 scales shaped either
+///   - SM100/SM12x: UE8M0-compatible row-major F32 scales shaped either
 ///     `[n, ceil(k / 128)]` (per row) or
 ///     `[ceil(n / 128), ceil(k / 128)]` (128-row blocks). This function
 ///     prepares both operands on every call; retain prepared weight scales and
@@ -68,7 +68,7 @@ pub fn fp8_gemm_nt(a: &Tensor, a_scale: &Tensor, b: &Tensor, b_scale: &Tensor) -
 
     let scale_dtype = match arch {
         Arch::Sm90 => DeepGemmDType::F32,
-        Arch::Sm100 => DeepGemmDType::PackedUe8M0,
+        Arch::Sm100 | Arch::Sm120 => DeepGemmDType::PackedUe8M0,
     };
     let a_scale_transformed = prepare_fp8_gemm_scale(a_scale, m, k, 1, 128, scale_dtype)?;
 
@@ -80,7 +80,7 @@ pub fn fp8_gemm_nt(a: &Tensor, a_scale: &Tensor, b: &Tensor, b_scale: &Tensor) -
             require_raw_scale(b_scale_spec, expected, "b_scale")?;
             b_scale_tensor = b_scale.clone();
         }
-        Arch::Sm100 => {
+        Arch::Sm100 | Arch::Sm120 => {
             let b_scale_raw_spec = tensor_spec(b_scale, DeepGemmDType::F32, "b_scale")?;
             let scale_cols = ceil_div(k, 128)?;
             let gran_mn = if b_scale_raw_spec.shape == [n, scale_cols] {
@@ -89,7 +89,7 @@ pub fn fp8_gemm_nt(a: &Tensor, a_scale: &Tensor, b: &Tensor, b_scale: &Tensor) -
                 128
             } else {
                 return invalid_arg(format!(
-                    "SM100 b_scale shape must be [{n}, {scale_cols}] or [{}, {scale_cols}], got {:?}",
+                    "SM100/SM12x b_scale shape must be [{n}, {scale_cols}] or [{}, {scale_cols}], got {:?}",
                     ceil_div(n, 128)?,
                     b_scale_raw_spec.shape
                 ));
@@ -158,7 +158,7 @@ pub fn prepare_fp8_gemm_scale(
 /// - `b`: contiguous CUDA `F8E4M3 [n, k]`.
 /// - SM90 `a_scale`: transformed F32 `[m, ceil(k / 128)]`; `b_scale`:
 ///   contiguous checkpoint F32 `[ceil(n / 128), ceil(k / 128)]`.
-/// - SM100 `a_scale` and `b_scale`: packed UE8M0 I32 tensors returned by
+/// - SM100/SM12x `a_scale` and `b_scale`: packed UE8M0 I32 tensors returned by
 ///   [`prepare_fp8_gemm_scale`] for logical MN sizes `m` and `n`.
 /// - returns contiguous CUDA `BF16 [m, n]`.
 pub fn fp8_gemm_nt_prepared_scales(
@@ -190,7 +190,7 @@ pub fn fp8_gemm_nt_prepared_scales(
             ensure_dtype(b_scale, CandleDType::F32, "b_scale")?;
             DeepGemmDType::F32
         }
-        Arch::Sm100 => {
+        Arch::Sm100 | Arch::Sm120 => {
             ensure_dtype(a_scale, CandleDType::I32, "a_scale")?;
             ensure_dtype(b_scale, CandleDType::I32, "b_scale")?;
             DeepGemmDType::PackedUe8M0
@@ -496,17 +496,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA, SM100, and the DeepGEMM JIT toolchain"]
-    fn sm100_prepared_block_scale_gemm_smoke() -> Result<()> {
+    #[ignore = "requires CUDA and the DeepGEMM JIT toolchain"]
+    fn architecture_native_gemm_smoke() -> Result<()> {
         let Some(device) = cuda_device_or_skip() else {
             return Ok(());
         };
         init_deepgemm()?;
-        if deepgemm::device_info()?.arch()? != Arch::Sm100 {
-            println!("Skipping test: prepared block-scale smoke requires SM100");
-            return Ok(());
-        }
-
+        let arch = deepgemm::device_info()?.arch()?;
         let m = 64usize;
         let n = 128usize;
         let k = 128usize;
@@ -515,12 +511,15 @@ mod tests {
         let b = Tensor::from_vec(vec![one; n * k], (n, k), &device)?;
         let a_scale = Tensor::ones((m, 1), CandleDType::F32, &device)?;
         let b_scale = Tensor::ones((1, 1), CandleDType::F32, &device)?;
-        let prepared_a =
-            prepare_fp8_gemm_scale(&a_scale, m, k, 1, 128, DeepGemmDType::PackedUe8M0)?;
-        let prepared_b =
-            prepare_fp8_gemm_scale(&b_scale, n, k, 128, 128, DeepGemmDType::PackedUe8M0)?;
-
-        let output = fp8_gemm_nt_prepared_scales(&a, &prepared_a, &b, &prepared_b)?;
+        let output = if arch == Arch::Sm90 {
+            fp8_gemm_nt(&a, &a_scale, &b, &b_scale)?
+        } else {
+            let prepared_a =
+                prepare_fp8_gemm_scale(&a_scale, m, k, 1, 128, DeepGemmDType::PackedUe8M0)?;
+            let prepared_b =
+                prepare_fp8_gemm_scale(&b_scale, n, k, 128, 128, DeepGemmDType::PackedUe8M0)?;
+            fp8_gemm_nt_prepared_scales(&a, &prepared_a, &b, &prepared_b)?
+        };
         let output = output.to_dtype(CandleDType::F32)?.to_vec2::<f32>()?;
         assert!(
             output
@@ -528,6 +527,40 @@ mod tests {
                 .flatten()
                 .all(|value| (*value - k as f32).abs() < 1.0)
         );
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires CUDA SM120 or SM121 and the DeepGEMM JIT toolchain"]
+    fn sm120_dense_gemm_tail_shapes() -> Result<()> {
+        let Some(device) = cuda_device_or_skip() else {
+            return Ok(());
+        };
+        init_deepgemm()?;
+        if deepgemm::device_info()?.arch()? != Arch::Sm120 {
+            return Ok(());
+        }
+        for (m, n, k) in [(3, 72, 384), (129, 136, 640)] {
+            let one = float8::F8E4M3::from_f32(1.0);
+            let a = Tensor::from_vec(vec![one; m * k], (m, k), &device)?;
+            let b = Tensor::from_vec(vec![one; n * k], (n, k), &device)?;
+            let scale_cols = k / 128;
+            let scales: Vec<f32> = (0..scale_cols)
+                .map(|i| if i % 2 == 0 { 1.0 } else { 2.0 })
+                .collect();
+            let a_scale = Tensor::from_vec(scales.repeat(m), (m, scale_cols), &device)?;
+            let b_scale = Tensor::ones((n.div_ceil(128), scale_cols), CandleDType::F32, &device)?;
+            let expected = scales.iter().sum::<f32>() * 128.0;
+            let output = fp8_gemm_nt(&a, &a_scale, &b, &b_scale)?;
+            assert_eq!(output.dims(), &[m, n]);
+            assert!(
+                output
+                    .to_dtype(CandleDType::F32)?
+                    .to_vec2::<f32>()?
+                    .iter()
+                    .flatten()
+                    .all(|value| *value == expected)
+            );
+        }
         Ok(())
     }
 }
