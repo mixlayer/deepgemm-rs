@@ -34,7 +34,7 @@ pub struct MqaLogitsSpec {
 pub struct PagedMqaLogitsMetadataSpec {
     /// Context lengths: `[batch_size, next_n]`, `i32`.
     pub context_lens: TensorSpec<2>,
-    /// Optional SM100 varlen indices: `[batch_size]`, `i32`.
+    /// Optional SM100/SM12x per-token request IDs: `[batch_size]`, `i32`.
     pub indices: Option<TensorSpec<1>>,
     /// KV page size. SM90/SM12x support `64`; SM100 supports `32` or `64`.
     pub block_kv: usize,
@@ -62,7 +62,7 @@ pub struct PagedMqaLogitsSpec {
     pub block_table: TensorSpec<2>,
     /// Schedule metadata: `[num_sms + 1, 2]`, `i32`.
     pub schedule_meta: TensorSpec<2>,
-    /// Optional SM100 varlen indices: `[batch_size]`, `i32`.
+    /// Optional SM100/SM12x per-token request IDs: `[batch_size]`, `i32`.
     pub indices: Option<TensorSpec<1>>,
     /// Logical output width.
     pub max_context_len: usize,
@@ -458,9 +458,9 @@ fn validate_paged_metadata_spec(spec: &PagedMqaLogitsMetadataSpec, arch: Arch) -
     require_positive(spec.num_sms, "num_sms")?;
 
     if let Some(indices) = spec.indices {
-        if arch != Arch::Sm100 || next_n != 1 {
+        if arch == Arch::Sm90 || next_n != 1 {
             return Err(Error::UnsupportedArch(
-                "varlen paged MQA indices require SM100 and next_n == 1".into(),
+                "varlen paged MQA indices require SM100 or SM12x with next_n == 1".into(),
             ));
         }
         require_i32_vector(indices, batch_size, "indices")?;
@@ -548,9 +548,9 @@ fn validate_paged_mqa_logits_spec(spec: &PagedMqaLogitsSpec, arch: Arch) -> Resu
     require_2d_i32(spec.schedule_meta, [spec.num_sms + 1, 2], "schedule_meta")?;
 
     if let Some(indices) = spec.indices {
-        if arch != Arch::Sm100 || next_n != 1 {
+        if arch == Arch::Sm90 || next_n != 1 {
             return Err(Error::UnsupportedArch(
-                "varlen paged MQA indices require SM100 and next_n == 1".into(),
+                "varlen paged MQA indices require SM100 or SM12x with next_n == 1".into(),
             ));
         }
         require_i32_vector(indices, batch_size, "indices")?;
@@ -823,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn sm120_paged_metadata_accepts_only_fixed_64_token_pages() {
+    fn sm120_paged_metadata_validates_page_size_and_varlen_shape() {
         let mut spec = PagedMqaLogitsMetadataSpec {
             context_lens: TensorSpec::contiguous(DType::I32, [16, 2]),
             indices: None,
@@ -840,6 +840,14 @@ mod tests {
         assert!(paged_mqa_logits_metadata_layout(&spec, Arch::Sm120).is_err());
         spec.block_kv = 64;
         spec.context_lens = TensorSpec::contiguous(DType::I32, [16, 3]);
+        assert!(paged_mqa_logits_metadata_layout(&spec, Arch::Sm120).is_err());
+        spec.indices = Some(TensorSpec::contiguous(DType::I32, [16]));
+        spec.context_lens = TensorSpec::contiguous(DType::I32, [16, 2]);
+        assert!(paged_mqa_logits_metadata_layout(&spec, Arch::Sm120).is_err());
+        spec.context_lens = TensorSpec::contiguous(DType::I32, [16, 1]);
+        assert!(paged_mqa_logits_metadata_layout(&spec, Arch::Sm120).is_ok());
+        assert!(paged_mqa_logits_metadata_layout(&spec, Arch::Sm90).is_err());
+        spec.indices = Some(TensorSpec::contiguous(DType::I32, [15]));
         assert!(paged_mqa_logits_metadata_layout(&spec, Arch::Sm120).is_err());
     }
 }

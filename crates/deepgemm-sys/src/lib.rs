@@ -229,7 +229,36 @@ pub struct deepgemm_fp8_gemm_nt_params_t {
     pub stream: deepgemm_cuda_stream_t,
 }
 
+pub type deepgemm_qsa_mode_t = c_int;
+pub const DEEPGEMM_QSA_ABSOLUTE: deepgemm_qsa_mode_t = 0;
+pub const DEEPGEMM_QSA_RELATIVE: deepgemm_qsa_mode_t = 1;
+pub const DEEPGEMM_QSA_PAGED: deepgemm_qsa_mode_t = 2;
+
+/// Contiguous QSA scoring buffers and their geometry. See deepgemm_c_api.h.
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct deepgemm_qsa_logits_params_t {
+    pub q: *const c_void,
+    pub keys: *const c_void,
+    pub starts_or_table: *const i32,
+    pub ends: *const i32,
+    pub logits: *mut f32,
+    pub rows: i32,
+    pub heads: i32,
+    pub head_dim: i32,
+    pub width: i32,
+    pub pages: i32,
+    pub page_size: i32,
+    pub table_cols: i32,
+    pub mode: deepgemm_qsa_mode_t,
+    pub dtype: deepgemm_dtype_t,
+    pub score_scale: f32,
+    pub stream: deepgemm_cuda_stream_t,
+}
+
 unsafe extern "C" {
+    /// Scores Qwen4 QSA packed or paged compressed keys on the supplied stream.
+    pub fn deepgemm_qsa_logits(params: *const deepgemm_qsa_logits_params_t) -> deepgemm_status_t;
     /// Returns the most recent error message recorded by the C ABI layer.
     pub fn deepgemm_last_error() -> *const c_char;
 

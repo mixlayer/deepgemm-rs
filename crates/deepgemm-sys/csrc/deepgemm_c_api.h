@@ -156,6 +156,30 @@ typedef struct deepgemm_paged_mqa_logits_params_t {
   deepgemm_cuda_stream_t stream;
 } deepgemm_paged_mqa_logits_params_t;
 
+typedef enum deepgemm_qsa_mode_t {
+  DEEPGEMM_QSA_ABSOLUTE = 0,
+  DEEPGEMM_QSA_RELATIVE = 1,
+  DEEPGEMM_QSA_PAGED = 2,
+} deepgemm_qsa_mode_t;
+
+// Packed inputs are [keys, 1, dim], paged inputs are [pages, page_size, 1, dim].
+// All buffers are contiguous. A null keys or table buffer is valid when its size is zero.
+typedef struct deepgemm_qsa_logits_params_t {
+  const void* q;
+  const void* keys;
+  const int32_t* starts_or_table;
+  const int32_t* ends;
+  float* logits;
+  int32_t rows, heads, head_dim, width;
+  int32_t pages, page_size, table_cols;
+  deepgemm_qsa_mode_t mode;
+  deepgemm_dtype_t dtype;
+  float score_scale;
+  deepgemm_cuda_stream_t stream;
+} deepgemm_qsa_logits_params_t;
+
+deepgemm_status_t deepgemm_qsa_logits(const deepgemm_qsa_logits_params_t* params);
+
 typedef struct deepgemm_fp8_gemm_scale_transform_params_t {
   deepgemm_tensor_t scale;
   deepgemm_tensor_mut_t transformed;

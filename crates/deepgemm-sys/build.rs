@@ -19,6 +19,7 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_runtime.cc");
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_mqa.h");
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_mqa.cc");
+    println!("cargo:rerun-if-changed=csrc/deepgemm_raw_qsa.cc");
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_gemm.h");
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_gemm.cc");
     println!(
@@ -49,6 +50,7 @@ fn main() {
         .file(manifest_dir.join("csrc").join("deepgemm_c_api.cc"))
         .file(manifest_dir.join("csrc").join("deepgemm_raw_runtime.cc"))
         .file(manifest_dir.join("csrc").join("deepgemm_raw_mqa.cc"))
+        .file(manifest_dir.join("csrc").join("deepgemm_raw_qsa.cc"))
         .file(manifest_dir.join("csrc").join("deepgemm_raw_gemm.cc"))
         .compile("deepgemm_c_api");
 }
@@ -188,17 +190,17 @@ fn validate_deepgemm_root(path: PathBuf, source: &str) -> PathBuf {
     );
     require_path(
         &root,
-        "deep_gemm/include/deep_gemm/legacy/impls/sm120_fp8_paged_mqa_logits.cuh",
+        "deep_gemm/include/deep_gemm/impls/sm120_fp8_paged_mqa_logits.cuh",
         source,
     );
     require_path(
         &root,
-        "deep_gemm/include/deep_gemm/legacy/impls/sm120_fp4_paged_mqa_logits.cuh",
+        "deep_gemm/include/deep_gemm/impls/sm120_fp4_paged_mqa_logits.cuh",
         source,
     );
     require_path(
         &root,
-        "deep_gemm/include/deep_gemm/legacy/scheduler/sm120_paged_mqa_logits.cuh",
+        "deep_gemm/include/deep_gemm/scheduler/sm120_paged_mqa_logits.cuh",
         source,
     );
     require_path(

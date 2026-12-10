@@ -74,9 +74,13 @@ impl Default for MqaLogitsConfig {
 
 /// Allocates and generates DeepGEMM paged MQA scheduler metadata.
 ///
+/// With request IDs, flatten the queries to one token per row. Adjacent rows with the
+/// same ID must share a page table and have nondecreasing context lengths. Generate
+/// metadata from the same lengths and IDs used to score the batch.
+///
 /// Arguments:
 /// - `context_lens`: `I32 [batch_size, next_n]`
-/// - `indices`: optional SM100 varlen indices, `I32 [batch_size]`; requires `next_n == 1`
+/// - `indices`: optional SM100/SM12x per-token request IDs, `I32 [batch_size]`; requires `next_n == 1`
 /// - `block_kv`: KV page size. SM90/SM12x support `64`; SM100 supports `32` or `64`.
 ///
 /// Returns a plan containing `schedule_meta`: `I32 [num_sms + 1, 2]`.
@@ -362,7 +366,7 @@ pub fn fp8_fp4_mqa_logits(
 /// - `context_lens`: `I32 [batch_size, next_n]`
 /// - `block_table`: `I32 [batch_size, max_block_len]`
 /// - `plan.schedule_meta`: `I32 [num_sms + 1, 2]`, generated with `paged_mqa_logits_plan`
-/// - `indices`: optional SM100 varlen indices, `I32 [batch_size]`; requires `next_n == 1`
+/// - `indices`: optional SM100/SM12x per-token request IDs, `I32 [batch_size]`; requires `next_n == 1`
 ///
 /// Returns a padded-stride logits view shaped `[batch_size * next_n, max_context_len]`.
 pub fn fp8_fp4_paged_mqa_logits(

@@ -460,7 +460,7 @@ void runtime_init(const std::string& deepgemm_root, const std::string& cuda_home
   const auto cuda = std::filesystem::weakly_canonical(cuda_home);
   require_file(root / "deep_gemm/include/deep_gemm/legacy/scheduler/sm90_paged_mqa_logits.cuh", "DeepGEMM SM90 scheduler header");
   require_file(root / "deep_gemm/include/deep_gemm/legacy/scheduler/sm100_paged_mqa_logits.cuh", "DeepGEMM SM100 scheduler header");
-  require_file(root / "deep_gemm/include/deep_gemm/legacy/scheduler/sm120_paged_mqa_logits.cuh", "DeepGEMM SM120 scheduler header");
+  require_file(root / "deep_gemm/include/deep_gemm/scheduler/sm120_paged_mqa_logits.cuh", "DeepGEMM SM120 scheduler header");
   require_file(root / "third-party/cutlass/include/cutlass/cutlass.h", "CUTLASS header");
   require_file(cuda / "bin/nvcc", "CUDA nvcc");
 

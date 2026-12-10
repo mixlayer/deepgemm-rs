@@ -4,6 +4,8 @@
 
 namespace deepgemm_rs {
 
+void launch_qsa_logits(const deepgemm_qsa_logits_params_t& params);
+
 void launch_fp8_fp4_mqa_logits(
     const deepgemm_mqa_logits_params_t& params);
 

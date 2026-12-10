@@ -13,6 +13,8 @@ pub mod gemm;
 pub mod grouped_gemm;
 /// MQA logits shape validation and layout helpers.
 pub mod mqa;
+/// Weight-free Qwen4 QSA logits.
+pub mod qsa;
 /// Runtime initialization helpers.
 pub mod runtime;
 /// Build-time DeepGEMM source checkout metadata.
@@ -36,6 +38,7 @@ pub use mqa::{
     logits_layout_from_sys, mqa_logits_layout, paged_mqa_logits_layout, paged_mqa_logits_metadata,
     paged_mqa_logits_metadata_layout,
 };
+pub use qsa::{QsaKeys, qsa_logits};
 pub use runtime::{
     DeviceInfo, KernelMaterializationEvent, KernelMaterializationHook, KernelMaterializationPhase,
     KernelMaterializationSource, device_info, init, num_sms, set_kernel_materialization_hook,

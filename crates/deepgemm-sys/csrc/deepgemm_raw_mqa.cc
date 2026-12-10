@@ -292,9 +292,9 @@ std::string sm90_sm120_metadata_code(
     bool sm120) {
   std::ostringstream code;
   code
-      << "#include <deep_gemm/legacy/scheduler/"
+      << "#include <deep_gemm/" << (sm120 ? "" : "legacy/") << "scheduler/"
       << (sm120 ? "sm120_paged_mqa_logits.cuh" : "sm90_paged_mqa_logits.cuh") << ">\n\n"
-      << "using namespace deep_gemm::legacy;\n\n"
+      << "using namespace deep_gemm" << (sm120 ? "" : "::legacy") << ";\n\n"
       << "static void __instantiate_kernel() {\n"
       << "    auto ptr = reinterpret_cast<void*>(&sched::"
       << (sm120 ? "sm120_paged_mqa_logits_metadata" : "sm90_paged_mqa_logits_metadata") << "<\n"
@@ -337,11 +337,12 @@ std::string sm90_sm120_paged_mqa_logits_code(
     int num_specialized_threads,
     int num_math_threads,
     deepgemm_dtype_t logits_dtype,
-    const char* kernel_name) {
+    const char* kernel_name,
+    bool sm120) {
   std::ostringstream code;
   code
-      << "#include <deep_gemm/legacy/impls/" << kernel_name << ".cuh>\n\n"
-      << "using namespace deep_gemm::legacy;\n\n"
+      << "#include <deep_gemm/" << (sm120 ? "" : "legacy/") << "impls/" << kernel_name << ".cuh>\n\n"
+      << "using namespace deep_gemm" << (sm120 ? "" : "::legacy") << ";\n\n"
       << "static void __instantiate_kernel() {\n"
       << "    auto ptr = reinterpret_cast<void*>(&" << kernel_name << "<\n"
       << "        " << next_n << ", " << num_heads << ",\n"
@@ -758,7 +759,7 @@ void launch_sm90_sm120_metadata(
   const int split_kv = sm120 ? 128 : 256;
   constexpr int num_threads = 32;
   const int aligned_batch_size = as_i32(align_i64_or_throw(batch_size, 32, "batch_size"), "aligned_batch_size");
-  const int num_smem_ints = is_varlen ? 3 * aligned_batch_size + 1 : aligned_batch_size;
+  const int64_t num_smem_ints = is_varlen ? 3LL * aligned_batch_size + 1 : aligned_batch_size;
 
   const char* kernel_name = sm120 ? "sm120_paged_mqa_logits_metadata" : "sm90_paged_mqa_logits_metadata";
   const auto runtime = build_kernel(
@@ -773,7 +774,7 @@ void launch_sm90_sm120_metadata(
   LaunchArgs launch_args;
   launch_args.grid_x = 1;
   launch_args.num_threads = num_threads;
-  launch_args.smem_size = num_smem_ints * static_cast<int>(sizeof(uint32_t));
+  launch_args.smem_size = as_i32(num_smem_ints * sizeof(uint32_t), "metadata shared memory");
   launch_args.enable_pdl = pdl_enabled();
 
   if (sm120) {
@@ -853,8 +854,8 @@ void launch_sm90_sm120_paged_mqa_logits(
   const int num_math_warp_groups = split_kv / mma_m;
   const int num_math_threads = num_math_warp_groups * 128;
   const bool is_context_lens_2d = true;
-  const bool is_varlen = false;
-  const int next_n_atom = next_n >= 2 ? 2 : 1;
+  const bool is_varlen = params.has_indices;
+  const int next_n_atom = (is_varlen || next_n >= 2) ? 2 : 1;
 
   const int kv_cache_stride_bytes = as_i32(params.fused_kv_cache.stride[0], "fused_kv_cache stride(0)");
   const auto* kv_scale_data = byte_ptr(params.fused_kv_cache.data) + block_kv * head_bytes;
@@ -940,7 +941,7 @@ void launch_sm90_sm120_paged_mqa_logits(
           split_kv,
           num_specialized_threads,
           num_math_threads,
-          params.logits.dtype, kernel_name));
+          params.logits.dtype, kernel_name, sm120));
 
   const uint32_t batch_size_arg = static_cast<uint32_t>(batch_size);
   const uint32_t stride_logits_arg = static_cast<uint32_t>(stride_logits);
@@ -948,7 +949,7 @@ void launch_sm90_sm120_paged_mqa_logits(
   const auto* context_lens = reinterpret_cast<const uint32_t*>(params.context_lens.data);
   auto* logits = params.logits.data;
   const auto* block_table = reinterpret_cast<const uint32_t*>(params.block_table.data);
-  const uint32_t* indices = nullptr;
+  const auto* indices = is_varlen ? static_cast<const uint32_t*>(params.indices.data) : nullptr;
   const auto* schedule_meta = reinterpret_cast<const uint32_t*>(params.schedule_meta.data);
 
   LaunchArgs launch_args;
@@ -1359,11 +1360,11 @@ void launch_paged_mqa_logits_metadata(
   }
 
   if (device.major == 12 && (device.minor == 0 || device.minor == 1)) {
-    if (is_varlen || block_kv != 64 || (next_n != 1 && next_n != 2)) {
+    if (block_kv != 64 || (next_n != 1 && (is_varlen || next_n != 2))) {
       throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT,
-          "SM12x paged metadata requires fixed next_n 1 or 2 and block_kv == 64");
+          "SM12x paged metadata requires 64-token pages and next_n 1 (or 2 for fixed batches)");
     }
-    launch_sm90_sm120_metadata(params, batch_size, next_n, num_sms, false, true);
+    launch_sm90_sm120_metadata(params, batch_size, next_n, num_sms, is_varlen, true);
     return;
   }
 
@@ -1571,7 +1572,7 @@ void launch_fp8_fp4_paged_mqa_logits(
   }
 
   if (device.major == 12 && (device.minor == 0 || device.minor == 1)) {
-    if (is_varlen || block_kv != 64 || (next_n != 1 && next_n != 2) ||
+    if (block_kv != 64 || (next_n != 1 && (is_varlen || next_n != 2)) ||
         params.weights.dtype != DEEPGEMM_DTYPE_F32 ||
         (num_heads != 16 && num_heads != 32 && num_heads != 64) ||
         (is_fp4 ? head_dim != 128 : (head_dim != 32 && head_dim != 64 && head_dim != 128))) {

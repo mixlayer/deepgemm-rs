@@ -409,6 +409,11 @@ extern "C" deepgemm_status_t deepgemm_fp8_gemm_scale_layout(
       out);
 }
 
+extern "C" deepgemm_status_t deepgemm_qsa_logits(const deepgemm_qsa_logits_params_t* params) {
+  if (!params) return set_error(DEEPGEMM_STATUS_INVALID_ARGUMENT, "QSA params must not be null");
+  return ffi_call([&]() { deepgemm_rs::launch_qsa_logits(*params); });
+}
+
 extern "C" deepgemm_status_t deepgemm_fp8_fp4_mqa_logits(
     const deepgemm_mqa_logits_params_t* params) {
   if (params == nullptr) {
