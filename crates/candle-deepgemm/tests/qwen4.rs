@@ -140,6 +140,30 @@ fn sigmoid(x: f32) -> f32 {
 
 #[test]
 #[ignore = "requires CUDA and the DeepGEMM JIT toolchain"]
+fn qwen4_gated_residual_five_branch_scaling() -> Result<()> {
+    let d = gpu()?;
+    let (branches, hidden, rank) = (5, 8, 8);
+    let width = branches * hidden;
+    let input = Tensor::ones((1, width), DType::BF16, &d)?;
+    let block = Tensor::ones((1, hidden), DType::BF16, &d)?;
+    // The down and injection projections round to 5.25. A BF16 reciprocal of five changes both gates.
+    let down = Tensor::full(bf16::from_f32(67.0 / 512.0), (rank, width), &d)?;
+    let inject = down.narrow(0, 0, branches)?;
+    let up = Tensor::full(bf16::from_f32(1.0 / rank as f32), (width, rank), &d)?;
+    let mixed = qwen4_hc_mix(&input, &down, &up, branches)?;
+    let combined = qwen4_hc_combine(&block, &input, &input, &inject)?;
+
+    let score = round(5.25 / branches as f32);
+    let low = round(score * sigmoid(score));
+    let expected_mix = bf16::from_f32(sigmoid(low));
+    let expected_combine = bf16::from_f32(1.0 + 2.0 * round(sigmoid(score)));
+    assert_eq!(mixed.to_vec2::<bf16>()?, [vec![expected_mix; hidden]]);
+    assert_eq!(combined.to_vec2::<bf16>()?, [vec![expected_combine; width]]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA and the DeepGEMM JIT toolchain"]
 fn qwen4_gated_residual_matches_bf16_reference() -> Result<()> {
     let d = gpu()?;
     for (rows, hidden, rank) in [(5, 16, 8), (2, 2048, 256)] {

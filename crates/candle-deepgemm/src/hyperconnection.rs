@@ -53,6 +53,14 @@ fn sigmoid_bf16(x: &Tensor) -> candle::Result<Tensor> {
         .to_dtype(DType::BF16)
 }
 
+fn scale_branch_scores(scores: &Tensor, branches: usize) -> candle::Result<Tensor> {
+    // An empty BF16 projection already has the output dtype. CUDA casts require work to launch.
+    if scores.elem_count() == 0 {
+        return Ok(scores.clone());
+    }
+    (scores.to_dtype(DType::F32)? / branches as f64)?.to_dtype(DType::BF16)
+}
+
 /// Mixes normalized branches into one BF16 [rows, hidden] block input.
 /// Checkpoint weights are [rank, branches * hidden] and [branches * hidden, rank].
 /// Both BF16 projections use DeepGEMM and require rank and flattened width divisible by eight.
@@ -67,9 +75,8 @@ pub fn qwen4_hc_mix(
     if width != normalized.dim(1)? || up.dims() != [width, rank] {
         return invalid_arg("HC down/up weights must have shapes [rank, width] and [width, rank]");
     }
-    let low = bf16_gemm_nt(normalized, down)?
-        .affine(1.0 / branches as f64, 0.0)?
-        .silu()?;
+    let down_scores = bf16_gemm_nt(normalized, down)?;
+    let low = scale_branch_scores(&down_scores, branches)?.silu()?;
     let scores = bf16_gemm_nt(&low, up)?;
     if shape.0 == 0 {
         return Ok(scores.narrow(1, 0, shape.2)?);
@@ -114,11 +121,11 @@ pub fn qwen4_hc_combine(
     }
     // Four gates are below DeepGEMM's N alignment. Accumulate the long, narrow
     // projection in FP32 and round once at the BF16 linear-layer boundary.
-    let scores = normalized
+    let inject_scores = normalized
         .to_dtype(DType::F32)?
         .matmul(&inject.to_dtype(DType::F32)?.t()?)?
-        .to_dtype(DType::BF16)?
-        .affine(1.0 / branches as f64, 0.0)?;
+        .to_dtype(DType::BF16)?;
+    let scores = scale_branch_scores(&inject_scores, branches)?;
     let gates = sigmoid_bf16(&scores)?.affine(2.0, 0.0)?.unsqueeze(2)?;
     let update = block.unsqueeze(1)?.broadcast_mul(&gates)?;
     Ok(residual.add(&update.flatten_from(1)?)?)
