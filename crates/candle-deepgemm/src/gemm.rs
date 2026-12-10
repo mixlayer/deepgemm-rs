@@ -572,6 +572,44 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA and the DeepGEMM JIT toolchain"]
+    fn prepares_wide_scales_and_contiguous_offset_views() -> Result<()> {
+        let Some(device) = cuda_device_or_skip() else {
+            return Ok(());
+        };
+        init_deepgemm()?;
+        let rows = 65;
+        // 518 columns cross the old packing limit and leave two lanes in the last word.
+        for (cols, offset) in [(518, 0), (6, 1), (518, 1)] {
+            let values: Vec<f32> = (0..offset + rows * cols)
+                .map(|i| [0.5, 1.0, 2.0, 4.0, 8.0][i % 5])
+                .collect();
+            let scales = Tensor::from_slice(&values, values.len(), &device)?
+                .narrow(0, offset, rows * cols)?
+                .reshape((rows, cols))?;
+            assert!(scales.is_contiguous());
+            assert_eq!(scales.layout().start_offset(), offset);
+            let prepare = |dtype| prepare_fp8_gemm_scale(&scales, rows, cols * 32, 1, 32, dtype);
+            let transposed = prepare(DeepGemmDType::F32)?
+                .contiguous()?
+                .to_vec2::<f32>()?;
+            let packed = prepare(DeepGemmDType::PackedUe8M0)?
+                .contiguous()?
+                .to_vec2::<i32>()?;
+
+            for (row, expected) in values[offset..].chunks_exact(cols).enumerate() {
+                assert_eq!(transposed[row], expected);
+                for (word, group) in expected.chunks(4).enumerate() {
+                    let mut lanes = [0.0; 4];
+                    lanes[..group.len()].copy_from_slice(group);
+                    assert_eq!(packed[row][word], packed_ue8m0(lanes));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and the DeepGEMM JIT toolchain"]
     fn architecture_native_gemm_smoke() -> Result<()> {
         let Some(device) = cuda_device_or_skip() else {
             return Ok(());
@@ -655,8 +693,14 @@ mod tests {
         if arch == Arch::Sm90 {
             return Ok(());
         }
-        // Include tails and a long-K case that exercises split-K on SM12x.
-        for (m, n, k) in [(3usize, 72usize, 384usize), (17, 136, 640), (3, 64, 4096)] {
+        for (m, n, k) in [
+            (3usize, 72usize, 384usize),
+            (17, 136, 640),
+            // Exercises split-K on SM12x.
+            (3, 64, 4096),
+            // Qwen3-14B down-projection K, with small M/N tiles on SM100.
+            (1, 8, 17_408),
+        ] {
             let values_a: Vec<f32> = (0..m * k).map(|i| (i % 5) as f32 - 2.0).collect();
             let values_b: Vec<u8> = (0..n * k / 2)
                 .map(|i| if i % 3 == 0 { 0x42 } else { 0xa2 })

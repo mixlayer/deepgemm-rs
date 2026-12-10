@@ -229,7 +229,8 @@ pub fn fp8_fp4_mqa_logits(
         config.logits_dtype,
         q.device(),
     )?;
-    let logits = allocation.narrow(1, 0, layout.logical_shape[1])?;
+    let [rows, cols] = layout.logical_shape;
+    let logits = allocation.narrow(0, 0, rows)?.narrow(1, 0, cols)?;
 
     {
         let (q_storage, q_layout) = q.storage_and_layout();
@@ -842,7 +843,8 @@ mod tests {
         deepgemm::init(root, &cuda_home)?;
         let arch = deepgemm::device_info()?.arch()?;
 
-        let (queries, heads, kv_len, page_size) = (4usize, 32usize, 256usize, 64usize);
+        // Six queries leave a partial four-query tile in the dense kernel.
+        let (queries, heads, kv_len, page_size) = (6usize, 32usize, 256usize, 64usize);
         for fp4 in [false, true] {
             if fp4 && arch == deepgemm::Arch::Sm90 {
                 continue;
@@ -891,8 +893,8 @@ mod tests {
                 )
             };
             let weights = Tensor::ones((queries, heads), CandleDType::F32, &device)?;
-            let start_values = [0i32, 5, 32, 96];
-            let end_values = [1i32, 127, 129, kv_len as i32];
+            let start_values = [0i32, 5, 32, 96, 127, 197];
+            let end_values = [1i32, 127, 129, kv_len as i32, 191, 255];
             let starts = Tensor::from_slice(&start_values, queries, &device)?;
             let ends = Tensor::from_slice(&end_values, queries, &device)?;
             let expected = (heads * head_dim) as f32;
@@ -906,6 +908,7 @@ mod tests {
                 &ends,
                 MqaLogitsConfig::default(),
             )?;
+            assert_eq!(dense.dims(), &[queries, kv_len]);
             for (row, values) in dense.to_vec2::<f32>()?.iter().enumerate() {
                 for (column, value) in values.iter().enumerate() {
                     if (start_values[row] as usize..end_values[row] as usize).contains(&column) {

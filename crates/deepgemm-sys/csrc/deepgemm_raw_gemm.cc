@@ -970,12 +970,15 @@ void launch_sm100_fp8_gemm_nt(
       config.storage.load_block_n,
       as_i32(params.b.stride[0], "b stride(0)"),
       config.storage.swizzle_b_mode);
+  // The SM100 scale barrier counts the full UTCCP-aligned shared-memory tiles.
+  const auto [sf_block_m, sf_block_n] =
+      sm100_sf_aligned_blocks(config.layout.block_m, config.layout.block_n);
   const auto tensor_map_sfa = make_tma_2d_desc(
       params.a_scale.data,
       params.a_scale.dtype,
       tma_aligned_mn(m, params.a_scale.dtype, "a_scale aligned m"),
       as_i32(ceil_div_i64(k, gran_k_a * 4), "a_scale packed k blocks"),
-      config.layout.block_m,
+      sf_block_m,
       1,
       tma_aligned_mn(m, params.a_scale.dtype, "a_scale stride"),
       0);
@@ -984,7 +987,7 @@ void launch_sm100_fp8_gemm_nt(
       params.b_scale.dtype,
       tma_aligned_mn(n, params.b_scale.dtype, "b_scale aligned n"),
       as_i32(ceil_div_i64(k, gran_k_b * 4), "b_scale packed k blocks"),
-      config.layout.block_n,
+      sf_block_n,
       1,
       tma_aligned_mn(n, params.b_scale.dtype, "b_scale stride"),
       0);
@@ -1238,6 +1241,11 @@ void launch_fp8_gemm_transform_scale(
   const int gran_mn = static_cast<int>(gran_mn_i64);
   const int gran_k = static_cast<int>(gran_k_i64);
   const int64_t sf_k = ceil_div_i64(k, gran_k);
+  constexpr int kScaleVectorBytes = 16;
+  const int64_t aligned_mn = align_i64(mn, kScaleVectorBytes / sizeof(float));
+  if (aligned_mn > UINT32_MAX || sf_k > UINT32_MAX) {
+    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "scale dimensions must fit CUDA uint32 arguments");
+  }
   require_shape_2d(params.scale, ceil_div_i64(mn, gran_mn), sf_k, "scale");
 
   if (params.transformed.dtype != DEEPGEMM_DTYPE_F32 &&
@@ -1252,16 +1260,19 @@ void launch_fp8_gemm_transform_scale(
       params.transformed.dtype,
       "transformed");
 
-  if (sf_k <= 0 || sf_k > 512) {
-    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "scale K blocks must be between 1 and 512");
+  const auto scale_address = reinterpret_cast<uintptr_t>(params.scale.data);
+  if (scale_address % alignof(float) != 0 ||
+      reinterpret_cast<uintptr_t>(params.transformed.data) % alignof(uint32_t) != 0) {
+    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "scale input and output must be 4-byte aligned");
   }
 
-  if (gran_mn != 1) {
+  // The tiled kernels use vector loads and 32-bit indices. The scalar kernels
+  // support offset views and 64-bit indexing, including when gran_mn == 1.
+  if (gran_mn != 1 || scale_address % kScaleVectorBytes != 0 || sf_k > INT32_MAX / aligned_mn) {
     constexpr int num_threads = 256;
     if (mn > INT64_MAX / sf_k) {
       throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "broadcast scale element count overflowed");
     }
-    const int aligned_mn = tma_aligned_mn(mn, params.transformed.dtype, "transformed");
     const auto mn_arg = static_cast<uint32_t>(mn);
     const auto sf_k_arg = static_cast<uint32_t>(sf_k);
     const auto gran_mn_arg = static_cast<uint32_t>(gran_mn);
