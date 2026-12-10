@@ -123,6 +123,8 @@ This layer accepts Candle CUDA tensors, extracts stream-safe CUDA pointers, maps
 | --- | --- | --- | --- | --- |
 | Dense FP8 GEMM NT | Implemented | Implemented | Implemented | SM100/SM12x use packed UE8M0 scales |
 | Dense FP8 × MXFP4 GEMM NT | Unsupported | Implemented | Implemented | Packed E2M1 weights, per-32 K UE8M0 scales |
+| M-grouped FP8 GEMM NT | Implemented | Implemented | Implemented | Contiguous routed rows and per-expert masked batches |
+| M-grouped FP8 × MXFP4 GEMM NT | Unsupported | Implemented | Implemented | Same routing layouts with packed E2M1 expert weights |
 | Dense FP8 MQA logits | Implemented | Implemented | Implemented | Legacy attention contract |
 | Dense FP4 MQA logits | Rejected | Implemented | Implemented | SM12x requires head dimension 128 |
 | Paged MQA metadata | Implemented | Implemented | Implemented | SM12x uses 64-token pages, fixed `next_n` of 1 or 2 |
@@ -134,6 +136,12 @@ All implemented operations are exposed through the safe Rust and Candle APIs.
 SM12x dense and paged MQA support 16, 32, or 64 heads, FP32 weights, and FP32 or BF16 logits. FP8 head dimensions are 32, 64, or 128. SM12x paged MQA currently supports fixed-length requests only. SM12x dense GEMM selects tiles and pipeline depth using the fork's dense NT heuristics, swaps FP8 operands for small-M decode, and uses split-K when the selected plan benefits from it. The Candle API allocates scratch on the launch stream; low-level Rust callers can query `fp8_fp4_gemm_nt_workspace_elements` and supply FP32 scratch to `fp8_fp4_gemm_nt` (without scratch, split-K is disabled).
 
 For dense FP8 × MXFP4 GEMM on SM100/SM12x, `candle_deepgemm::fp8_fp4_gemm_nt` accepts FP8 A `[m, k]` and packed E2M1 U8 B `[n, k/2]`, with `k` divisible by 128. FP32 scales must represent UE8M0-compatible powers of two, with one scale per 128 logical K elements for A and per 32 for B. Use `fp8_fp4_gemm_nt_prepared_scales` when reusing prepared scales. This is the MXFP4 format, not NVFP4.
+
+### Grouped expert GEMM
+
+Use `m_grouped_fp8_fp4_gemm_nt_contiguous` for FP8 activations `[m, k]` already arranged by expert. Each 128-row block contains one expert’s live rows followed by optional padding. Supply a contiguous I32 vector of `m` expert IDs with `-1` for padding. Use `m_grouped_fp8_fp4_gemm_nt_masked` for activations `[experts, capacity, k]` and a CUDA I32 vector holding the live row count for each expert. Both layouts use a multiple of 128 for the stored row count or capacity. Output has the same leading dimensions as the activations and ends in `n` BF16 values. Consume only live rows.
+
+Stack FP8 weights as `[experts, n, k]` or Blackwell MXFP4 weights as `[experts, n, k/2]`. The raw-scale APIs use the dense scale recipes per expert. On Blackwell, `prepare_fp8_gemm_scale` can pack all experts’ weight scales in one launch. Keep that tensor and use the corresponding `_prepared_scales` entry point on subsequent batches. Hopper takes the original FP32 block weight scales and transformed FP32 activation scales.
 
 ## Development
 

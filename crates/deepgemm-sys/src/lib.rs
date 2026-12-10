@@ -294,5 +294,11 @@ unsafe extern "C" {
         workspace: *mut f32,
         workspace_elements: u64,
     ) -> deepgemm_status_t;
+    /// Runs contiguous or masked M-grouped NT GEMM, selected by the rank of A.
+    pub fn deepgemm_m_grouped_fp8_fp4_gemm_nt(
+        params: *const deepgemm_fp8_gemm_nt_params_t,
+        routing: *const deepgemm_tensor_t,
+        routing_scratch: *const deepgemm_tensor_mut_t,
+    ) -> deepgemm_status_t;
     pub fn deepgemm_fp8_gemm_nt(params: *const deepgemm_fp8_gemm_nt_params_t) -> deepgemm_status_t;
 }

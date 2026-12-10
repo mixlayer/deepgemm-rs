@@ -449,6 +449,14 @@ extern "C" deepgemm_status_t deepgemm_fp8_gemm_transform_scale(
   });
 }
 
+extern "C" deepgemm_status_t deepgemm_m_grouped_fp8_fp4_gemm_nt(
+    const deepgemm_fp8_gemm_nt_params_t* params, const deepgemm_tensor_t* routing,
+    const deepgemm_tensor_mut_t* routing_scratch) {
+  if (!params || !routing)
+    return set_error(DEEPGEMM_STATUS_INVALID_ARGUMENT, "grouped GEMM params and routing must not be null");
+  return ffi_call([&]() { deepgemm_rs::launch_m_grouped_fp8_fp4_gemm_nt(*params, *routing, routing_scratch); });
+}
+
 extern "C" deepgemm_status_t deepgemm_fp8_gemm_nt(
     const deepgemm_fp8_gemm_nt_params_t* params) {
   if (params == nullptr) {

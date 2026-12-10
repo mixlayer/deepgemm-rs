@@ -143,6 +143,9 @@ pub fn fp8_fp4_gemm_nt(
 /// - returns an F32 or packed-UE8M0 (`I32` in Candle) logical tensor with
 ///   shape and strides from `deepgemm::fp8_gemm_scale_layout`.
 ///
+/// A leading expert dimension is also supported. All expert scales are transformed
+/// in a single GPU launch, and each output matrix has its own aligned storage.
+///
 /// For packed UE8M0 output every input F32 value must already be a finite,
 /// positive, exponent-only power of two. This operation changes layout and
 /// broadcasts MN blocks; it does not numerically requantize weights.
@@ -154,14 +157,20 @@ pub fn prepare_fp8_gemm_scale(
     gran_k: usize,
     transformed_dtype: DeepGemmDType,
 ) -> Result<Tensor> {
-    ensure_rank(scale, 2, "scale")?;
     ensure_dtype(scale, CandleDType::F32, "scale")?;
-    let scale_spec = tensor_spec(scale, DeepGemmDType::F32, "scale")?;
-    require_raw_scale(
-        scale_spec,
-        [ceil_div(mn, gran_mn)?, ceil_div(k, gran_k)?],
-        "scale",
-    )?;
+    let (rows, cols) = (ceil_div(mn, gran_mn)?, ceil_div(k, gran_k)?);
+    let groups = match scale.dims() {
+        [r, c] if (*r, *c) == (rows, cols) => None,
+        [g, r, c] if *g > 0 && (*r, *c) == (rows, cols) => Some(*g),
+        _ => {
+            return invalid_arg(format!(
+                "scale must have shape [{rows}, {cols}] or [groups, {rows}, {cols}]"
+            ));
+        }
+    };
+    if !scale.is_contiguous() {
+        return invalid_arg("scale must be row-major contiguous");
+    }
 
     let (stream, device_id) = stream_and_device_id(scale)?;
     let device_info = deepgemm::device_info()?;
@@ -172,16 +181,41 @@ pub fn prepare_fp8_gemm_scale(
         ));
     }
     let transformed_layout = deepgemm::fp8_gemm_scale_layout(mn, k, gran_k, transformed_dtype)?;
-    transform_scale(
-        scale,
-        scale_spec,
-        transformed_layout,
-        mn,
-        k,
-        gran_mn,
-        gran_k,
-        &stream,
-    )
+    let (cols, aligned_mn) = (
+        transformed_layout.allocation_shape[0],
+        transformed_layout.allocation_shape[1],
+    );
+    let dtype = candle_dtype_for_deepgemm(transformed_dtype);
+    match groups {
+        Some(g) => {
+            let out = Tensor::zeros((g, cols, aligned_mn), dtype, scale.device())?
+                .transpose(1, 2)?
+                .narrow(1, 0, mn)?;
+            transform_scale(
+                scale,
+                out,
+                transformed_dtype,
+                [mn, k],
+                [gran_mn, gran_k],
+                &stream,
+                deepgemm::fp8_gemm_transform_grouped_scale,
+            )
+        }
+        None => {
+            let out = Tensor::zeros((cols, aligned_mn), dtype, scale.device())?
+                .transpose(0, 1)?
+                .narrow(0, 0, mn)?;
+            transform_scale(
+                scale,
+                out,
+                transformed_dtype,
+                [mn, k],
+                [gran_mn, gran_k],
+                &stream,
+                deepgemm::fp8_gemm_transform_scale,
+            )
+        }
+    }
 }
 
 /// Launches dense FP8 `nt` GEMM with architecture-native scale tensors.
@@ -369,17 +403,16 @@ fn dense_gemm_nt_prepared_scales(
     Ok(d)
 }
 
-fn transform_scale(
+fn transform_scale<const RANK: usize>(
     scale: &Tensor,
-    scale_spec: TensorSpec<2>,
-    transformed_layout: deepgemm::TensorLayout2D,
-    mn: usize,
-    k: usize,
-    gran_mn: usize,
-    gran_k: usize,
+    transformed: Tensor,
+    transformed_dtype: DeepGemmDType,
+    [mn, k]: [usize; 2],
+    [gran_mn, gran_k]: [usize; 2],
     stream: &Arc<CudaStream>,
+    launch_transform: unsafe fn(&Fp8GemmScaleTransformLaunch<RANK>) -> deepgemm::Result<()>,
 ) -> Result<Tensor> {
-    let transformed = allocate_transformed_scale(transformed_layout, scale.device())?;
+    let scale_spec = tensor_spec(scale, DeepGemmDType::F32, "scale")?;
     {
         let (scale_storage, scale_layout) = scale.storage_and_layout();
         let scale_ptr = tensor_ptr_by_dtype(
@@ -390,10 +423,9 @@ fn transform_scale(
             "scale",
         )?;
         let (transformed_storage, transformed_storage_layout) = transformed.storage_and_layout();
-        let transformed_dtype = candle_dtype_for_deepgemm(transformed_layout.dtype);
         let transformed_ptr = tensor_ptr_by_dtype(
             &transformed_storage,
-            transformed_dtype,
+            candle_dtype_for_deepgemm(transformed_dtype),
             transformed_storage_layout.start_offset(),
             stream,
             "transformed",
@@ -403,7 +435,7 @@ fn transform_scale(
             scale: tensor_arg(scale_ptr.as_const_void(), scale_spec),
             transformed: TensorOut {
                 data: transformed_ptr.as_mut_void(),
-                spec: transformed_layout.logical_spec(),
+                spec: tensor_spec(&transformed, transformed_dtype, "transformed")?,
             },
             mn,
             k,
@@ -414,23 +446,9 @@ fn transform_scale(
 
         // SAFETY: pointers come from live Candle CUDA tensors on the launch stream,
         // and specs were checked by the safe DeepGEMM wrapper.
-        unsafe { deepgemm::fp8_gemm_transform_scale(&launch)? };
+        unsafe { launch_transform(&launch)? };
     }
     Ok(transformed)
-}
-
-fn allocate_transformed_scale(
-    layout: deepgemm::TensorLayout2D,
-    device: &candle::Device,
-) -> Result<Tensor> {
-    let allocation = Tensor::zeros(
-        (layout.allocation_shape[0], layout.allocation_shape[1]),
-        candle_dtype_for_deepgemm(layout.dtype),
-        device,
-    )?;
-    Ok(allocation
-        .transpose(0, 1)?
-        .narrow(0, 0, layout.logical_shape[0])?)
 }
 
 fn validate_devices(a: &Tensor, a_scale: &Tensor, b: &Tensor, b_scale: &Tensor) -> Result<()> {
@@ -456,7 +474,7 @@ fn require_raw_scale(spec: TensorSpec<2>, expected_shape: [usize; 2], name: &str
     Ok(())
 }
 
-fn tensor_spec<const RANK: usize>(
+pub(crate) fn tensor_spec<const RANK: usize>(
     tensor: &Tensor,
     dtype: DeepGemmDType,
     name: &str,
@@ -485,7 +503,7 @@ fn tensor_arg<const RANK: usize>(
     TensorArg { data, spec }
 }
 
-fn candle_dtype_for_deepgemm(dtype: DeepGemmDType) -> CandleDType {
+pub(crate) fn candle_dtype_for_deepgemm(dtype: DeepGemmDType) -> CandleDType {
     match dtype {
         DeepGemmDType::Fp8E4M3 => CandleDType::F8E4M3,
         DeepGemmDType::PackedUe8M0 | DeepGemmDType::I32 => CandleDType::I32,

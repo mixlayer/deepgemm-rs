@@ -5,6 +5,8 @@
 pub mod error;
 /// Candle dense FP8 GEMM integration.
 pub mod gemm;
+/// Candle M-grouped GEMM integration.
+pub mod grouped_gemm;
 /// Candle MQA logits integration.
 pub mod mqa;
 /// Candle tensor validation and CUDA pointer helpers.
@@ -16,6 +18,10 @@ pub use error::{Error, Result};
 pub use gemm::{
     fp8_fp4_gemm_nt, fp8_fp4_gemm_nt_prepared_scales, fp8_gemm_nt, fp8_gemm_nt_prepared_scales,
     prepare_fp8_gemm_scale,
+};
+pub use grouped_gemm::{
+    m_grouped_fp8_fp4_gemm_nt_contiguous, m_grouped_fp8_fp4_gemm_nt_contiguous_prepared_scales,
+    m_grouped_fp8_fp4_gemm_nt_masked, m_grouped_fp8_fp4_gemm_nt_masked_prepared_scales,
 };
 pub use mqa::{
     MqaLogitsConfig, PagedMqaLogitsConfig, PagedMqaLogitsPlan, fp8_fp4_mqa_logits,

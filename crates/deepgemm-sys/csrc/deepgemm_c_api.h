@@ -243,6 +243,14 @@ deepgemm_status_t deepgemm_fp8_gemm_transform_scale(
   const deepgemm_fp8_gemm_scale_transform_params_t* params
 );
 
+// M-grouped NT with prepared scales. Rank-2 A uses row expert IDs, rank-3 A uses
+// per-expert live row counts. M/capacity is padded to 128. Optional I32 scratch
+// matching routing bounds counts and converts invalid IDs to padding on the stream.
+// With null scratch, the caller guarantees IDs in [-1, groups) or counts in [0, M].
+deepgemm_status_t deepgemm_m_grouped_fp8_fp4_gemm_nt(
+    const deepgemm_fp8_gemm_nt_params_t* params, const deepgemm_tensor_t* routing,
+    const deepgemm_tensor_mut_t* routing_scratch);
+
 deepgemm_status_t deepgemm_fp8_gemm_nt(
   const deepgemm_fp8_gemm_nt_params_t* params
 );

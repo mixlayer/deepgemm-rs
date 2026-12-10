@@ -66,13 +66,13 @@ pub struct Fp8GemmNtSpec {
 
 /// Raw launch arguments for transforming FP8 GEMM scales.
 #[derive(Debug, Copy, Clone)]
-pub struct Fp8GemmScaleTransformLaunch {
+pub struct Fp8GemmScaleTransformLaunch<const RANK: usize = 2> {
     /// Raw FP32 scale tensor:
     /// `F32 [ceil(mn / gran_mn), ceil(k / gran_k)]`.
-    pub scale: TensorArg<2>,
+    pub scale: TensorArg<RANK>,
     /// Transformed scale tensor. Dtype and dims are defined by
     /// `fp8_gemm_scale_layout(mn, k, gran_k, transformed_dtype)`.
-    pub transformed: TensorOut<2>,
+    pub transformed: TensorOut<RANK>,
     /// Number of logical rows in `scale`.
     pub mn: usize,
     /// GEMM K dimension before scale blocking.
@@ -188,6 +188,26 @@ pub fn fp8_gemm_scale_layout(
 /// `stream` has completed.
 pub unsafe fn fp8_gemm_transform_scale(params: &Fp8GemmScaleTransformLaunch) -> Result<()> {
     validate_fp8_gemm_scale_transform_spec(&params.spec())?;
+    unsafe { launch_scale_transform(params) }
+}
+
+/// Transforms a contiguous stack of expert scales in a single kernel launch.
+/// The leading axis indexes experts. Each expert has the same raw and transformed
+/// scale layout as [`fp8_gemm_transform_scale`].
+///
+/// # Safety
+///
+/// Pointers must describe live device allocations of the specified layouts on
+/// the launch stream until the transform completes.
+pub unsafe fn fp8_gemm_transform_grouped_scale(
+    params: &Fp8GemmScaleTransformLaunch<3>,
+) -> Result<()> {
+    unsafe { launch_scale_transform(params) }
+}
+
+unsafe fn launch_scale_transform<const RANK: usize>(
+    params: &Fp8GemmScaleTransformLaunch<RANK>,
+) -> Result<()> {
     let raw = deepgemm_sys::deepgemm_fp8_gemm_scale_transform_params_t {
         scale: params.scale.to_raw()?,
         transformed: params.transformed.to_raw()?,
