@@ -121,6 +121,7 @@ This layer accepts Candle CUDA tensors, extracts stream-safe CUDA pointers, maps
 
 | Kernel surface | SM90 | SM100 | SM120/SM121 | Notes |
 | --- | --- | --- | --- | --- |
+| Dense BF16 GEMM NT | Implemented | Implemented | Implemented | BF16 inputs and output, FP32 accumulation |
 | Dense FP8 GEMM NT | Implemented | Implemented | Implemented | SM100/SM12x use packed UE8M0 scales |
 | Dense FP8 × MXFP4 GEMM NT | Unsupported | Implemented | Implemented | Packed E2M1 weights, per-32 K UE8M0 scales |
 | M-grouped FP8 GEMM NT | Implemented | Implemented | Implemented | Contiguous routed rows and per-expert masked batches |
@@ -133,9 +134,13 @@ This layer accepts Candle CUDA tensors, extracts stream-safe CUDA pointers, maps
 | Other GEMMs, Mega MoE, HyperConnection | Not bound | Not bound | Not bound | Available upstream where supported |
 
 All implemented operations are exposed through the safe Rust and Candle APIs.
-SM12x dense and paged MQA support 16, 32, or 64 heads, FP32 weights, and FP32 or BF16 logits. FP8 head dimensions are 32, 64, or 128. SM12x paged MQA currently supports fixed-length requests only. SM12x dense GEMM selects tiles and pipeline depth using the fork's dense NT heuristics, swaps FP8 operands for small-M decode, and uses split-K when the selected plan benefits from it. The Candle API allocates scratch on the launch stream; low-level Rust callers can query `fp8_fp4_gemm_nt_workspace_elements` and supply FP32 scratch to `fp8_fp4_gemm_nt` (without scratch, split-K is disabled).
+SM12x dense and paged MQA support 16, 32, or 64 heads, FP32 weights, and FP32 or BF16 logits. FP8 head dimensions are 32, 64, or 128. SM12x paged MQA currently supports fixed-length requests only. SM12x dense FP8 GEMM selects tiles and pipeline depth using the fork's dense NT heuristics, swaps FP8 operands for small-M decode, and uses split-K when the selected plan benefits from it. The Candle API allocates scratch on the launch stream; low-level Rust callers can query `fp8_fp4_gemm_nt_workspace_elements` and supply FP32 scratch to `fp8_fp4_gemm_nt` (without scratch, split-K is disabled).
 
 For dense FP8 × MXFP4 GEMM on SM100/SM12x, `candle_deepgemm::fp8_fp4_gemm_nt` accepts FP8 A `[m, k]` and packed E2M1 U8 B `[n, k/2]`, with `k` divisible by 128. FP32 scales must represent UE8M0-compatible powers of two, with one scale per 128 logical K elements for A and per 32 for B. Use `fp8_fp4_gemm_nt_prepared_scales` when reusing prepared scales. This is the MXFP4 format, not NVFP4.
+
+### Dense BF16 GEMM
+
+On SM90, SM100, SM120 and SM121, `candle_deepgemm::bf16_gemm_nt(&a, &weight)` computes `A[m,k] @ weight[n,k].T` and returns a contiguous BF16 tensor shaped `[m,n]`. Pass row-major BF16 inputs on the current CUDA device. N and K must be positive multiples of eight and the data pointers must be 16-byte aligned. M can be zero or end in a partial tile. This entry point selects the fork's custom kernel and requires no scales or scratch.
 
 ### Grouped expert GEMM
 

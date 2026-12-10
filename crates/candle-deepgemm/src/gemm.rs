@@ -1,11 +1,14 @@
-//! Candle CUDA bindings for dense FP8 GEMM.
+//! Candle CUDA bindings for dense GEMM.
 
 use std::sync::Arc;
 
-use candle::{DType as CandleDType, Tensor, cuda::cudarc::driver::CudaStream};
+use candle::{
+    CudaStorage, DType as CandleDType, Storage, Tensor,
+    cuda::cudarc::driver::{CudaStream, DevicePtrMut},
+};
 use deepgemm::{
-    Arch, DType as DeepGemmDType, Fp8GemmNtLaunch, Fp8GemmNtSpec, Fp8GemmScaleTransformLaunch,
-    TensorArg, TensorOut, TensorSpec,
+    Arch, Bf16GemmNtLaunch, DType as DeepGemmDType, Fp8GemmNtLaunch, Fp8GemmNtSpec,
+    Fp8GemmScaleTransformLaunch, TensorArg, TensorOut, TensorSpec,
 };
 
 use crate::{
@@ -15,6 +18,67 @@ use crate::{
         ensure_dtype, ensure_rank, ensure_same_device, stream_and_device_id, tensor_ptr_by_dtype,
     },
 };
+
+/// Computes `a[m,k] @ b[n,k].T` with the SM90, SM100, or SM120/SM121 DeepGEMM kernel.
+/// Inputs and output are contiguous BF16. Accumulation uses FP32.
+/// Both inputs must be on the current CUDA device.
+/// N and K must be positive multiples of eight and input addresses 16-byte aligned.
+pub fn bf16_gemm_nt(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    ensure_same_device(a, b, "b")?;
+    ensure_dtype(a, CandleDType::BF16, "a")?;
+    ensure_dtype(b, CandleDType::BF16, "b")?;
+    let a_spec = tensor_spec(a, DeepGemmDType::BF16, "a")?;
+    let b_spec = tensor_spec(b, DeepGemmDType::BF16, "b")?;
+    let [m, n] = deepgemm::bf16_gemm_nt_output_shape(&a_spec, &b_spec)?;
+    let (stream, device_id) = stream_and_device_id(a)?;
+    let info = deepgemm::device_info()?;
+    if info.device != device_id {
+        return invalid_arg("BF16 GEMM tensors must be on the current CUDA device");
+    }
+    info.arch()?;
+    if m == 0 {
+        return Ok(Tensor::zeros((0, n), CandleDType::BF16, a.device())?);
+    }
+
+    let device = a.device().as_cuda_device()?;
+    // SAFETY: M and N fit in i32, and the kernel writes all M*N BF16 values.
+    let mut output = unsafe { device.alloc::<half::bf16>(m * n)? };
+    {
+        let (a_storage, a_layout) = a.storage_and_layout();
+        let (b_storage, b_layout) = b.storage_and_layout();
+        let a_ptr = tensor_ptr_by_dtype(
+            &a_storage,
+            CandleDType::BF16,
+            a_layout.start_offset(),
+            &stream,
+            "a",
+        )?;
+        let b_ptr = tensor_ptr_by_dtype(
+            &b_storage,
+            CandleDType::BF16,
+            b_layout.start_offset(),
+            &stream,
+            "b",
+        )?;
+        let (d_ptr, _write) = output.device_ptr_mut(&stream);
+        let launch = Bf16GemmNtLaunch {
+            a: tensor_arg(a_ptr.as_const_void(), a_spec),
+            b: tensor_arg(b_ptr.as_const_void(), b_spec),
+            d: TensorOut {
+                data: d_ptr as *mut _,
+                spec: TensorSpec::contiguous(DeepGemmDType::BF16, [m, n]),
+            },
+            stream: stream.cu_stream().cast(),
+        };
+        // SAFETY: the pointer guards order the input reads and the fresh output write on this stream.
+        unsafe { deepgemm::bf16_gemm_nt(&launch)? };
+    }
+    Ok((
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(output, device.clone())),
+        (m, n),
+    )
+        .into())
+}
 
 /// Launches dense DeepGEMM FP8 `nt` GEMM on Candle CUDA tensors.
 ///

@@ -166,6 +166,13 @@ typedef struct deepgemm_fp8_gemm_scale_transform_params_t {
   deepgemm_cuda_stream_t stream;
 } deepgemm_fp8_gemm_scale_transform_params_t;
 
+typedef struct deepgemm_bf16_gemm_nt_params_t {
+  deepgemm_tensor_t a;
+  deepgemm_tensor_t b;
+  deepgemm_tensor_mut_t d;
+  deepgemm_cuda_stream_t stream;
+} deepgemm_bf16_gemm_nt_params_t;
+
 typedef struct deepgemm_fp8_gemm_nt_params_t {
   deepgemm_tensor_t a;
   deepgemm_tensor_t a_scale;
@@ -242,6 +249,10 @@ deepgemm_status_t deepgemm_fp8_fp4_paged_mqa_logits(
 deepgemm_status_t deepgemm_fp8_gemm_transform_scale(
   const deepgemm_fp8_gemm_scale_transform_params_t* params
 );
+
+// SM90, SM100 and SM120/SM121. BF16 D[m,n] = A[m,k] @ B[n,k].T. Row-major, 16-byte aligned,
+// with positive N and K divisible by 8. M may be zero.
+deepgemm_status_t deepgemm_bf16_gemm_nt(const deepgemm_bf16_gemm_nt_params_t* params);
 
 // M-grouped NT with prepared scales. Rank-2 A uses row expert IDs, rank-3 A uses
 // per-expert live row counts. M/capacity is padded to 128. Optional I32 scratch

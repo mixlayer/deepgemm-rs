@@ -3,7 +3,7 @@
 
 /// Candle integration error types.
 pub mod error;
-/// Candle dense FP8 GEMM integration.
+/// Candle dense GEMM integration.
 pub mod gemm;
 /// Candle M-grouped GEMM integration.
 pub mod grouped_gemm;
@@ -16,8 +16,8 @@ pub use deepgemm;
 
 pub use error::{Error, Result};
 pub use gemm::{
-    fp8_fp4_gemm_nt, fp8_fp4_gemm_nt_prepared_scales, fp8_gemm_nt, fp8_gemm_nt_prepared_scales,
-    prepare_fp8_gemm_scale,
+    bf16_gemm_nt, fp8_fp4_gemm_nt, fp8_fp4_gemm_nt_prepared_scales, fp8_gemm_nt,
+    fp8_gemm_nt_prepared_scales, prepare_fp8_gemm_scale,
 };
 pub use grouped_gemm::{
     m_grouped_fp8_fp4_gemm_nt_contiguous, m_grouped_fp8_fp4_gemm_nt_contiguous_prepared_scales,

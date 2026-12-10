@@ -32,6 +32,10 @@ struct GemmLayout {
   int block_k = kBlockK;
   int cluster_m = 1;
   int cluster_n = 1;
+  deepgemm_dtype_t a_dtype = DEEPGEMM_DTYPE_FP8_E4M3;
+
+  // FP8 and TMA-unpacked MXFP4 take one byte per operand in shared memory.
+  int operand_bytes() const { return a_dtype == DEEPGEMM_DTYPE_BF16 ? 2 : 1; }
 
   int cluster_size() const {
     return cluster_m * cluster_n;
@@ -218,7 +222,8 @@ void print_gemm_config_once(
   }
 
   std::cout
-      << "DeepGEMM raw " << arch << " " << groups.kernel_type() << " fp8_gemm_nt"
+      << "DeepGEMM raw " << arch << " " << groups.kernel_type()
+      << (config.layout.a_dtype == DEEPGEMM_DTYPE_BF16 ? " bf16_gemm_nt" : " fp8_gemm_nt")
       << "(m=" << m << ", n=" << n << ", k=" << k << ", num_sms=" << num_sms << "): "
       << "layout(swap_ab=" << config.layout.swap_ab
       << ", block_m=" << config.layout.block_m
@@ -443,8 +448,7 @@ StorageConfig sm90_storage_config(const GemmLayout& layout) {
   storage.load_block_n = layout.block_n;
   storage.store_block_m = layout.block_m;
   storage.store_block_n = layout.block_n;
-  storage.swizzle_a_mode = get_swizzle_mode(layout.block_k, 1);
-  storage.swizzle_b_mode = get_swizzle_mode(layout.block_k, 1);
+  storage.swizzle_a_mode = storage.swizzle_b_mode = get_swizzle_mode(layout.block_k, layout.operand_bytes());
   storage.swizzle_cd_mode = get_swizzle_mode(storage.store_block_n, 2);
   return storage;
 }
@@ -453,13 +457,13 @@ PipelineConfig sm90_pipeline_config(int k, const GemmLayout& layout, const Stora
   constexpr int kNumMaxStages = 16;
   const int smem_cd = align_int(layout.block_m * layout.block_n * 2, 1024);
   const int smem_barriers = kNumMaxStages * 8 * 2;
-  const int smem_a_per_stage = storage.load_block_m * layout.block_k;
-  const int smem_b_per_stage = storage.load_block_n * layout.block_k;
-  const int smem_sfa_per_stage = align_int(layout.block_m * 4, 128);
+  const int smem_ab_per_stage = (storage.load_block_m + storage.load_block_n) * layout.block_k * layout.operand_bytes();
+  const bool has_scales = layout.a_dtype != DEEPGEMM_DTYPE_BF16;
+  const int smem_sfa_per_stage = has_scales ? align_int(layout.block_m * 4, 128) : 0;
   const int use_uniform_sfb = layout.block_k % layout.block_n == 0 ? 1 : 2;
-  const int smem_extra_sfb = align_int(ceil_div_int(k, layout.block_k) * 4 * use_uniform_sfb, 8);
+  const int smem_extra_sfb = has_scales ? align_int(ceil_div_int(k, layout.block_k) * 4 * use_uniform_sfb, 8) : 0;
   const int smem_extra = smem_cd + smem_barriers + smem_extra_sfb;
-  const int smem_per_stage = smem_a_per_stage + smem_b_per_stage + smem_sfa_per_stage;
+  const int smem_per_stage = smem_ab_per_stage + smem_sfa_per_stage;
   const int num_stages = std::min((kSmemCapacity - smem_extra) / smem_per_stage, kNumMaxStages);
   return {smem_extra + num_stages * smem_per_stage, num_stages};
 }
@@ -483,7 +487,7 @@ LayoutInfo sm90_layout_info(int m, int n, int k, int num_sms, const GemmLayout& 
   const double l2_bandwidth_per_cycle = std::min(64.0 * num_sms, 8e6 / 1.3e3);
   const double l1_bandwidth_per_cycle = 128.0 * num_sms;
   constexpr int wgmma_m = 64;
-  constexpr int elem_size_ab = 1;
+  const int elem_size_ab = layout.operand_bytes();
   constexpr int elem_size_cd = 2;
 
   const int64_t num_bytes_l2_ab =
@@ -512,7 +516,9 @@ LayoutInfo sm90_layout_info(int m, int n, int k, int num_sms, const GemmLayout& 
   return {num_waves, last_wave_util, num_cycles, layout};
 }
 
-std::vector<GemmLayout> sm90_layout_candidates(int m, int, int k, int num_sms) {
+std::vector<GemmLayout> sm90_layout_candidates(int m, int k, int num_sms, deepgemm_dtype_t a_dtype) {
+  const bool bf16 = a_dtype == DEEPGEMM_DTYPE_BF16;
+  const int block_k = bf16 ? 64 : kBlockK;
   std::vector<int> block_m_candidates = {64, 128};
   if (m <= 16) {
     block_m_candidates.push_back(16);
@@ -524,7 +530,8 @@ std::vector<GemmLayout> sm90_layout_candidates(int m, int, int k, int num_sms) {
 
   std::vector<int> block_n_candidates;
   const int step = std::lcm(16, kBlockNMultipleOf);
-  for (int block_n = step; block_n <= 192; block_n += step) {
+  const int max_block_n = bf16 ? 256 : 192;
+  for (int block_n = step; block_n <= max_block_n; block_n += step) {
     block_n_candidates.push_back(block_n);
   }
 
@@ -539,14 +546,14 @@ std::vector<GemmLayout> sm90_layout_candidates(int m, int, int k, int num_sms) {
       }
       for (int block_m : block_m_candidates) {
         for (int block_n : block_n_candidates) {
-          if (block_n > kBlockK &&
+          if (!bf16 && block_n > kBlockK &&
               (block_n % (block_n - kBlockK) != 0 && kBlockK % (block_n - kBlockK) != 0)) {
             continue;
           }
           if (block_m > 128 && block_n > 128) {
             continue;
           }
-          GemmLayout layout{false, block_m, block_n, kBlockK, cluster_m, cluster_n};
+          GemmLayout layout{false, block_m, block_n, block_k, cluster_m, cluster_n, a_dtype};
           const auto storage = sm90_storage_config(layout);
           if (storage.swizzle_a_mode % 64 != 0 || storage.swizzle_b_mode % 64 != 0) {
             continue;
@@ -564,10 +571,11 @@ std::vector<GemmLayout> sm90_layout_candidates(int m, int, int k, int num_sms) {
   return candidates;
 }
 
-GemmConfig sm90_best_config(int m, int n, int k, int num_sms, LayoutInfo* selected_info) {
-  const auto candidates = sm90_layout_candidates(m, n, k, num_sms);
+GemmConfig sm90_best_config(int m, int n, int k, int num_sms, LayoutInfo* selected_info,
+                            deepgemm_dtype_t a_dtype = DEEPGEMM_DTYPE_FP8_E4M3) {
+  const auto candidates = sm90_layout_candidates(m, k, num_sms, a_dtype);
   if (candidates.empty()) {
-    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "no SM90 FP8 GEMM heuristic candidates");
+    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "no SM90 GEMM heuristic candidates");
   }
 
   GemmLayout best_layout = candidates.front();
@@ -589,8 +597,9 @@ GemmConfig sm90_best_config(int m, int n, int k, int num_sms, LayoutInfo* select
   return config;
 }
 
-std::pair<int, int> sm100_sf_aligned_blocks(int block_m, int block_n) {
-  return {align_int(block_m, 128), align_int(block_n, 128)};
+std::pair<int, int> sm100_sf_aligned_blocks(const GemmLayout& layout) {
+  if (layout.a_dtype == DEEPGEMM_DTYPE_BF16) return {0, 0};
+  return {align_int(layout.block_m, 128), align_int(layout.block_n, 128)};
 }
 
 StorageConfig sm100_storage_config(const GemmLayout& layout) {
@@ -599,8 +608,7 @@ StorageConfig sm100_storage_config(const GemmLayout& layout) {
   storage.load_block_n = layout.block_n / layout.cluster_m;
   storage.store_block_m = layout.swap_ab ? 16 : std::min(128, layout.block_m);
   storage.store_block_n = layout.block_n;
-  storage.swizzle_a_mode = get_swizzle_mode(layout.block_k, 1);
-  storage.swizzle_b_mode = get_swizzle_mode(layout.block_k, 1);
+  storage.swizzle_a_mode = storage.swizzle_b_mode = get_swizzle_mode(layout.block_k, layout.operand_bytes());
   storage.swizzle_cd_mode = get_swizzle_mode(storage.store_block_n, 2);
   return storage;
 }
@@ -612,15 +620,12 @@ PipelineConfig sm100_pipeline_config(const GemmLayout& layout, const StorageConf
       : storage.store_block_m * storage.swizzle_cd_mode * 2;
   const int smem_barriers = kNumMaxStages * 8 * 3 + 2 * 8 * 3 + 8;
   const int smem_tmem_ptr = 4;
-  const int smem_a_per_stage = storage.load_block_m * layout.block_k;
-  const int smem_b_per_stage = storage.load_block_n * layout.block_k;
-  const auto [sf_block_m, sf_block_n] =
-      sm100_sf_aligned_blocks(layout.block_m, layout.block_n);
+  const int smem_ab_per_stage = (storage.load_block_m + storage.load_block_n) * layout.block_k * layout.operand_bytes();
+  const auto [sf_block_m, sf_block_n] = sm100_sf_aligned_blocks(layout);
   const int smem_sfa_per_stage = sf_block_m * 4;
   const int smem_sfb_per_stage = sf_block_n * 4;
   const int smem_extra = smem_cd + smem_barriers + smem_tmem_ptr;
-  const int smem_per_stage =
-      smem_a_per_stage + smem_b_per_stage + smem_sfa_per_stage + smem_sfb_per_stage;
+  const int smem_per_stage = smem_ab_per_stage + smem_sfa_per_stage + smem_sfb_per_stage;
   const int num_stages = std::min((kSmemCapacity - smem_extra) / smem_per_stage, kNumMaxStages);
   return {smem_extra + num_stages * smem_per_stage, num_stages};
 }
@@ -666,7 +671,8 @@ bool sm100_layout_is_better(const LayoutInfo& a, const LayoutInfo& b) {
   return a.layout.block_m * a.layout.block_n < b.layout.block_m * b.layout.block_n;
 }
 
-std::vector<GemmLayout> sm100_layout_candidates(int m, int n, int k, int num_sms) {
+std::vector<GemmLayout> sm100_layout_candidates(int m, int n, int k, int num_sms, deepgemm_dtype_t a_dtype) {
+  const int block_k = a_dtype == DEEPGEMM_DTYPE_BF16 ? 64 : kBlockK;
   std::vector<GemmLayout> candidates;
   for (int swap_ab = 0; swap_ab < 2; ++swap_ab) {
     std::vector<int> block_m_candidates;
@@ -726,13 +732,13 @@ std::vector<GemmLayout> sm100_layout_candidates(int m, int n, int k, int num_sms
             if (swap_ab != 0 && block_n != 128) {
               continue;
             }
-            const auto [sf_block_m, sf_block_n] = sm100_sf_aligned_blocks(block_m, block_n);
+            GemmLayout layout{swap_ab != 0, block_m, block_n, block_k, cluster_m, cluster_n, a_dtype};
+            const auto [sf_block_m, sf_block_n] = sm100_sf_aligned_blocks(layout);
             const int tmem_sf_cols = sf_block_m / 32 + sf_block_n / 32;
             const int umma_n = swap_ab != 0 ? block_m : block_n;
             if (2 * umma_n + tmem_sf_cols > 512) {
               continue;
             }
-            GemmLayout layout{swap_ab != 0, block_m, block_n, kBlockK, cluster_m, cluster_n};
             const auto storage = sm100_storage_config(layout);
             if (storage.swizzle_a_mode != 128 || storage.swizzle_b_mode != 128) {
               continue;
@@ -746,10 +752,11 @@ std::vector<GemmLayout> sm100_layout_candidates(int m, int n, int k, int num_sms
   return candidates;
 }
 
-GemmConfig sm100_best_config(int m, int n, int k, int num_sms, LayoutInfo* selected_info) {
-  const auto candidates = sm100_layout_candidates(m, n, k, num_sms);
+GemmConfig sm100_best_config(int m, int n, int k, int num_sms, LayoutInfo* selected_info,
+                             deepgemm_dtype_t a_dtype = DEEPGEMM_DTYPE_FP8_E4M3) {
+  const auto candidates = sm100_layout_candidates(m, n, k, num_sms, a_dtype);
   if (candidates.empty()) {
-    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "no SM100 FP8 GEMM heuristic candidates");
+    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "no SM100 GEMM heuristic candidates");
   }
 
   GemmLayout best_layout = candidates.front();
@@ -1014,7 +1021,7 @@ void launch_sm100_fp8_gemm_nt(
       config.storage.swizzle_b_mode);
   // The SM100 scale barrier counts the full UTCCP-aligned shared-memory tiles.
   const auto [sf_block_m, sf_block_n] =
-      sm100_sf_aligned_blocks(config.layout.block_m, config.layout.block_n);
+      sm100_sf_aligned_blocks(config.layout);
   const auto tensor_map_sfa = make_tma_2d_desc(
       params.a_scale.data,
       params.a_scale.dtype,
@@ -1081,8 +1088,8 @@ void launch_sm100_fp8_gemm_nt(
       tensor_map_cd);
 }
 
-// Dense NT subset of SGLang's SM120ArchSpec. Both FP8 and mixed FP8/MXFP4
-// use one byte per logical element in shared memory (FP4 is unpacked by TMA).
+// Dense NT subset of SGLang's SM120ArchSpec. FP8 and MXFP4 use one byte per
+// element in shared memory (TMA unpacks FP4). BF16 uses two and has no scales.
 constexpr int kSm120SmemCapacity = 101376;
 constexpr int kSm120MaxStages = 16;
 constexpr int kSm120BarrierBytes = kSm120MaxStages * 8 * 2;
@@ -1105,9 +1112,11 @@ int sm120_split_k_factor(int m, int n, int k, int num_sms, const GemmLayout& lay
   return std::max(1, split);
 }
 
-GemmConfig sm120_best_config(int m, int n, int k, int num_sms, bool mixed_fp4,
+GemmConfig sm120_best_config(int m, int n, int k, int num_sms, deepgemm_dtype_t b_dtype,
                              bool allow_split, LayoutInfo* selected_info, const GemmGroups& groups = {}) {
-  const bool swap_ab = !groups.active() && m <= 16 && !mixed_fp4;
+  const bool bf16 = b_dtype == DEEPGEMM_DTYPE_BF16;
+  const int element_bytes = bf16 ? 2 : 1;
+  const bool swap_ab = !groups.active() && m <= 16 && b_dtype == DEEPGEMM_DTYPE_FP8_E4M3;
   if (swap_ab) std::swap(m, n);
   const bool small_n = n <= 32;
   std::vector<int> blocks_m{128};
@@ -1116,29 +1125,34 @@ GemmConfig sm120_best_config(int m, int n, int k, int num_sms, bool mixed_fp4,
     blocks_m.push_back(64);
   std::vector<int> blocks_n = small_n ? std::vector<int>{16} : std::vector<int>{64, 128};
   if (small_n && n > 16) blocks_n.push_back(32);
-  std::vector<int> blocks_k{128};
-  if (!mixed_fp4 && m >= 2048) blocks_k.insert(blocks_k.begin(), 64);
+  if (bf16 && !small_n) blocks_n = {32, 64, 96, 128};
+  std::vector<int> blocks_k{128 / element_bytes};
+  if (b_dtype != DEEPGEMM_DTYPE_PACKED_FP4_E2M1 && m >= 2048)
+    blocks_k.insert(blocks_k.begin(), 64 / element_bytes);
 
   GemmConfig best;
   LayoutInfo best_info;
   bool found = false;
   for (int bm : blocks_m) for (int bk : blocks_k) for (int bn : blocks_n) {
+    // K-major BF16 B is loaded in pairs of 8-column MMA tiles per N warp.
+    if (bf16 && bm == 64 && bn % 32 != 0) continue;
     GemmConfig cfg;
-    cfg.layout = {swap_ab, bm, bn, bk, 1, 1};
+    cfg.layout = {swap_ab, bm, bn, bk, 1, 1, bf16 ? DEEPGEMM_DTYPE_BF16 : DEEPGEMM_DTYPE_FP8_E4M3};
     auto& storage = cfg.storage;
     storage.load_block_m = bm;
     storage.load_block_n = bn;
     storage.store_block_m = bm;
     storage.store_block_n = bn;
-    storage.swizzle_a_mode = bk;
-    storage.swizzle_b_mode = bk;
-    storage.swizzle_cd_mode = !groups.active() && !swap_ab && bn >= 64 ? 128 : 0;
-    const int per_stage = (bm + bn) * bk + align_int(bm * 4, 128) + align_int(bn * 4, 128);
+    storage.swizzle_a_mode = bk * element_bytes;
+    storage.swizzle_b_mode = bk * element_bytes;
+    storage.swizzle_cd_mode = !groups.active() && !swap_ab && bn % 64 == 0 ? 128 : 0;
+    const int scale_bytes = bf16 ? 0 : align_int(bm * 4, 128) + align_int(bn * 4, 128);
+    const int per_stage = (bm + bn) * bk * element_bytes + scale_bytes;
     const auto stages = [&](int store_m) {
       const int d_bytes = storage.swizzle_cd_mode ? store_m * bn * 2 : 0;
       return std::min(kSm120MaxStages, (kSm120SmemCapacity - kSm120BarrierBytes - d_bytes) / per_stage);
     };
-    if (storage.swizzle_cd_mode && bm > 64 && stages(64) > stages(bm))
+    if (!bf16 && storage.swizzle_cd_mode && bm > 64 && stages(64) > stages(bm))
       storage.store_block_m = 64;
     cfg.pipeline.num_stages = stages(storage.store_block_m);
     if (cfg.pipeline.num_stages < 2) continue;
@@ -1182,7 +1196,7 @@ void launch_sm120_fp8_fp4_gemm_nt(
   require_mn_major_scale(params.b_scale, n, k, gran_k_b, DEEPGEMM_DTYPE_PACKED_UE8M0, "b_scale");
   if (m == 0) return;
   LayoutInfo info;
-  const auto cfg = sm120_best_config(m, n, k, num_sms, mixed_fp4, workspace != nullptr, &info, groups);
+  const auto cfg = sm120_best_config(m, n, k, num_sms, params.b.dtype, workspace != nullptr, &info, groups);
   if (cfg.split_k > 1 && reinterpret_cast<uintptr_t>(workspace) % alignof(float) != 0)
     throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "SM120 split-K workspace must be float-aligned");
   if (sm120_workspace_elements(m, n, cfg) > workspace_elements)
@@ -1268,7 +1282,100 @@ void launch_sm120_fp8_fp4_gemm_nt(
   }
 }
 
+std::string bf16_gemm_nt_code(int major, const char* kernel_name, int n, int k, int num_sms, const GemmConfig& cfg) {
+  const auto& l = cfg.layout;
+  const auto& s = cfg.storage;
+  std::ostringstream tile, pipeline, cluster;
+  tile << l.block_m << ", " << l.block_n << ", " << l.block_k << ", ";
+  pipeline << s.swizzle_a_mode << ", " << s.swizzle_b_mode << ", " << s.swizzle_cd_mode << ", "
+           << cfg.pipeline.num_stages << ", ";
+  cluster << l.cluster_size() << ", " << std::boolalpha << (l.cluster_n > 1) << ", " << num_sms << ", ";
+
+  std::ostringstream code;
+  code << "#include <deep_gemm/impls/" << kernel_name << ".cuh>\n"
+       << "using namespace deep_gemm;\nstatic void __instantiate_kernel() {\n"
+       << "  auto ptr = reinterpret_cast<void*>(&" << kernel_name << "_impl<";
+  if (major != 12) code << "cute::UMMA::Major::K, cute::UMMA::Major::K, ";
+  code << "0, " << n << ", " << k << ", ";
+  if (major == 9) {
+    code << "1, " << tile.str() << pipeline.str() << cfg.launch.num_tma_threads << ", "
+         << cfg.launch.num_math_threads << ", " << cluster.str() << "GemmType::Normal, false, cutlass::bfloat16_t";
+  } else if (major == 10) {
+    code << tile.str() << "1, " << pipeline.str() << cfg.launch.num_non_epilogue_threads << ", "
+         << cfg.launch.num_epilogue_threads << ", " << cluster.str() << kGroupedMAlignment << ", "
+         << std::boolalpha << l.swap_ab << ", false, GemmType::Normal, false, cutlass::bfloat16_t, "
+         << "epilogue::operators::Identity, 100";
+  } else {
+    code << "1, " << tile.str() << pipeline.str() << cfg.launch.num_tma_threads << ", "
+         << cfg.launch.num_math_threads << ", " << num_sms << ", GemmType::Normal, false, cutlass::bfloat16_t, true, "
+         << (l.block_m == 64 ? 2 : 1);
+  }
+  code << ">);\n}\n";
+  return code.str();
+}
+
 }  // namespace
+
+void launch_bf16_gemm_nt(const deepgemm_bf16_gemm_nt_params_t& params) {
+  require_contiguous_2d(params.a, DEEPGEMM_DTYPE_BF16, "a", true);
+  require_contiguous_2d(params.b, DEEPGEMM_DTYPE_BF16, "b");
+  require_contiguous_2d(params.d, DEEPGEMM_DTYPE_BF16, "d", true);
+  const int m = as_i32(params.a.shape[0], "m");
+  const int n = as_i32(params.b.shape[0], "n");
+  const int k = as_i32(params.a.shape[1], "k");
+  require_shape_2d(params.b, n, k, "b");
+  require_shape_2d_mut(params.d, m, n, "d");
+  if (k % 8 != 0 || n % 8 != 0)
+    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "BF16 GEMM requires K and N divisible by 8");
+  const auto device = current_device_info();
+  const bool sm12x = device.major == 12 && (device.minor == 0 || device.minor == 1);
+  if (device.major != 9 && device.major != 10 && !sm12x)
+    throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, "dense BF16 GEMM requires SM90, SM100, SM120 or SM121");
+  if (m == 0) return;
+  if ((reinterpret_cast<uintptr_t>(params.a.data) | reinterpret_cast<uintptr_t>(params.b.data) |
+       reinterpret_cast<uintptr_t>(params.d.data)) % 16 != 0)
+    throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "BF16 GEMM requires 16-byte aligned tensor addresses");
+
+  const int num_sms = effective_num_sms();
+  LayoutInfo info;
+  const char* kernel_name;
+  GemmConfig cfg;
+  if (device.major == 9) {
+    kernel_name = "sm90_bf16_gemm";
+    cfg = sm90_best_config(m, n, k, num_sms, &info, params.a.dtype);
+  } else if (device.major == 10) {
+    kernel_name = "sm100_bf16_gemm";
+    cfg = sm100_best_config(m, n, k, num_sms, &info, params.a.dtype);
+  } else {
+    kernel_name = "sm120_bf16_gemm";
+    cfg = sm120_best_config(m, n, k, num_sms, params.b.dtype, false, &info);
+  }
+  print_gemm_config_once(kernel_name, m, n, k, num_sms, cfg, info, {});
+  const auto& l = cfg.layout;
+  const auto& s = cfg.storage;
+  const auto map_a = make_tma_2d_desc(params.a.data, params.a.dtype, k, m, l.block_k, s.load_block_m, k, s.swizzle_a_mode);
+  const auto map_b = make_tma_2d_desc(params.b.data, params.b.dtype, k, n, l.block_k, s.load_block_n, k, s.swizzle_b_mode);
+  const auto map_d = make_tma_2d_desc(params.d.data, params.d.dtype, n, m, s.store_block_n, s.store_block_m, n, s.swizzle_cd_mode);
+  const auto runtime = build_kernel(kernel_name, bf16_gemm_nt_code(device.major, kernel_name, n, k, num_sms, cfg));
+  LaunchArgs launch;
+  launch.grid_x = num_sms;
+  launch.num_threads = cfg.launch.num_threads;
+  launch.smem_size = cfg.pipeline.smem_size;
+  launch.cluster_dim = l.cluster_size();
+  // BF16 kernels use ordinary stream ordering.
+  const auto stream = reinterpret_cast<CUstream>(params.stream);
+  const auto shape_m = static_cast<uint32_t>(m), shape_n = static_cast<uint32_t>(n), shape_k = static_cast<uint32_t>(k);
+  void* null = nullptr;
+  if (device.major == 9) {
+    launch_kernel(runtime, stream, launch, null, shape_m, shape_n, shape_k, map_a, map_b, map_d);
+  } else if (device.major == 10) {
+    launch_kernel(runtime, stream, launch, null, shape_m, shape_n, shape_k,
+        deep_gemm::EpilogueOperatorArgs{}, map_a, map_b, map_d);
+  } else {
+    launch_kernel(runtime, stream, launch, params.d.data, null, null, null, null, null,
+        shape_m, shape_n, shape_k, map_a, map_b, map_d);
+  }
+}
 
 void launch_fp8_gemm_transform_scale(
     const deepgemm_fp8_gemm_scale_transform_params_t& input) {
@@ -1452,7 +1559,7 @@ uint64_t fp8_fp4_gemm_nt_workspace_elements(int64_t m, int64_t n, int64_t k, dee
     throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, "dense GEMM workspace requires SM90, SM100 or SM12x");
   const int mi = as_i32(m, "m"), ni = as_i32(n, "n"), ki = as_i32(k, "k");
   return sm120_workspace_elements(mi, ni, sm120_best_config(mi, ni, ki, effective_num_sms(),
-      mixed_fp4, true, nullptr));
+      b_dtype, true, nullptr));
 }
 
 namespace {

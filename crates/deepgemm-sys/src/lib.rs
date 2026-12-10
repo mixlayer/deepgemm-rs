@@ -211,6 +211,15 @@ pub struct deepgemm_fp8_gemm_scale_transform_params_t {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct deepgemm_bf16_gemm_nt_params_t {
+    pub a: deepgemm_tensor_t,
+    pub b: deepgemm_tensor_t,
+    pub d: deepgemm_tensor_mut_t,
+    pub stream: deepgemm_cuda_stream_t,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct deepgemm_fp8_gemm_nt_params_t {
     pub a: deepgemm_tensor_t,
     pub a_scale: deepgemm_tensor_t,
@@ -299,6 +308,9 @@ unsafe extern "C" {
         params: *const deepgemm_fp8_gemm_nt_params_t,
         routing: *const deepgemm_tensor_t,
         routing_scratch: *const deepgemm_tensor_mut_t,
+    ) -> deepgemm_status_t;
+    pub fn deepgemm_bf16_gemm_nt(
+        params: *const deepgemm_bf16_gemm_nt_params_t,
     ) -> deepgemm_status_t;
     pub fn deepgemm_fp8_gemm_nt(params: *const deepgemm_fp8_gemm_nt_params_t) -> deepgemm_status_t;
 }

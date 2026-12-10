@@ -7,7 +7,7 @@ pub mod arch;
 pub mod dtype;
 /// Error types returned by the safe wrapper layer.
 pub mod error;
-/// Dense FP8 GEMM shape validation, scale transforms, and launches.
+/// Dense GEMM shape validation, scale transforms, and launches.
 pub mod gemm;
 /// M-grouped GEMM for routed expert inference.
 pub mod grouped_gemm;
@@ -24,8 +24,9 @@ pub use arch::Arch;
 pub use dtype::DType;
 pub use error::{Error, Result};
 pub use gemm::{
-    Fp8GemmNtLaunch, Fp8GemmNtSpec, Fp8GemmScaleTransformLaunch, Fp8GemmScaleTransformSpec,
-    fp8_fp4_gemm_nt, fp8_fp4_gemm_nt_workspace_elements, fp8_gemm_nt, fp8_gemm_nt_output_layout,
+    Bf16GemmNtLaunch, Fp8GemmNtLaunch, Fp8GemmNtSpec, Fp8GemmScaleTransformLaunch,
+    Fp8GemmScaleTransformSpec, bf16_gemm_nt, bf16_gemm_nt_output_shape, fp8_fp4_gemm_nt,
+    fp8_fp4_gemm_nt_workspace_elements, fp8_gemm_nt, fp8_gemm_nt_output_layout,
     fp8_gemm_scale_layout, fp8_gemm_transform_grouped_scale, fp8_gemm_transform_scale,
 };
 pub use grouped_gemm::{M_GROUPED_GEMM_ALIGNMENT, MGroupedGemmNtLaunch, m_grouped_fp8_fp4_gemm_nt};

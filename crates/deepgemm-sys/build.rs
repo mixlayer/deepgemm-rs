@@ -159,6 +159,13 @@ fn validate_deepgemm_root(path: PathBuf, source: &str) -> PathBuf {
         "deep_gemm/include/deep_gemm/legacy/scheduler/sm100_paged_mqa_logits.cuh",
         source,
     );
+    for header in [
+        "deep_gemm/include/deep_gemm/impls/sm90_bf16_gemm.cuh",
+        "deep_gemm/include/deep_gemm/impls/sm100_bf16_gemm.cuh",
+        "deep_gemm/include/deep_gemm/impls/sm120_bf16_gemm.cuh",
+    ] {
+        require_path(&root, header, source);
+    }
     require_path(
         &root,
         "deep_gemm/include/deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh",

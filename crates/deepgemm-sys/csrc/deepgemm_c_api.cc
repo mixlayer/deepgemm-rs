@@ -457,6 +457,11 @@ extern "C" deepgemm_status_t deepgemm_m_grouped_fp8_fp4_gemm_nt(
   return ffi_call([&]() { deepgemm_rs::launch_m_grouped_fp8_fp4_gemm_nt(*params, *routing, routing_scratch); });
 }
 
+extern "C" deepgemm_status_t deepgemm_bf16_gemm_nt(const deepgemm_bf16_gemm_nt_params_t* params) {
+  if (!params) return set_error(DEEPGEMM_STATUS_INVALID_ARGUMENT, "BF16 GEMM params must not be null");
+  return ffi_call([&]() { deepgemm_rs::launch_bf16_gemm_nt(*params); });
+}
+
 extern "C" deepgemm_status_t deepgemm_fp8_gemm_nt(
     const deepgemm_fp8_gemm_nt_params_t* params) {
   if (params == nullptr) {

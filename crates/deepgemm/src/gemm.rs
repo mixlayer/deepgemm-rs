@@ -3,6 +3,62 @@ use crate::{
     tensor::{i64_to_isize, i64_to_usize, require_contiguous, require_dtype, usize_to_i64},
 };
 
+/// Dense BF16 GEMM on SM90, SM100, and SM120/SM121. Computes `d[m,n] = a[m,k] @ b[n,k].T`.
+#[derive(Debug, Copy, Clone)]
+pub struct Bf16GemmNtLaunch {
+    pub a: TensorArg<2>,
+    pub b: TensorArg<2>,
+    pub d: TensorOut<2>,
+    pub stream: deepgemm_sys::deepgemm_cuda_stream_t,
+}
+
+/// Validates row-major BF16 inputs and returns the contiguous BF16 output shape.
+/// The TMA row strides require positive K and N divisible by eight. M may be zero.
+pub fn bf16_gemm_nt_output_shape(a: &TensorSpec<2>, b: &TensorSpec<2>) -> Result<[usize; 2]> {
+    let [m, k] = a.shape;
+    let [n, weight_k] = b.shape;
+    if weight_k != k || n == 0 || k == 0 || !n.is_multiple_of(8) || !k.is_multiple_of(8) {
+        return Err(Error::InvalidArgument(
+            "BF16 GEMM expects A[m,k], B[n,k] with positive K and N divisible by 8".into(),
+        ));
+    }
+    if [m, n, k].into_iter().any(|dim| dim > i32::MAX as usize) {
+        return Err(Error::InvalidArgument(
+            "BF16 GEMM dimensions must fit in i32".into(),
+        ));
+    }
+    for (spec, name) in [(a, "a"), (b, "b")] {
+        require_dtype(spec, DType::BF16, name)?;
+        if spec.shape[0] > 0 {
+            require_contiguous(spec, name)?;
+        }
+    }
+    Ok([m, n])
+}
+
+/// Launches the architecture's dense BF16 NT kernel with FP32 accumulation.
+///
+/// # Safety
+/// The device buffers must have the stated layouts and remain live until the
+/// stream completes. The output must not overlap either input. The native
+/// launch checks the 16-byte address alignment required by TMA.
+pub unsafe fn bf16_gemm_nt(params: &Bf16GemmNtLaunch) -> Result<()> {
+    let shape = bf16_gemm_nt_output_shape(&params.a.spec, &params.b.spec)?;
+    require_spec(
+        params.d.spec,
+        TensorSpec::contiguous(DType::BF16, shape),
+        "d",
+    )?;
+    let raw = deepgemm_sys::deepgemm_bf16_gemm_nt_params_t {
+        a: params.a.to_raw()?,
+        b: params.b.to_raw()?,
+        d: params.d.to_raw()?,
+        stream: params.stream,
+    };
+    // SAFETY: the caller guarantees valid storage and stream for this launch.
+    Error::check_raw_status(unsafe { deepgemm_sys::deepgemm_bf16_gemm_nt(&raw) })
+}
+
 /// Shape and dtype contract for transforming FP8 GEMM scales.
 ///
 /// Tensor contract:
@@ -463,6 +519,31 @@ fn require_positive(value: usize, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bf16_nt_output_shape_checks_k_and_tma_strides() {
+        let matrix = |shape| TensorSpec::contiguous(DType::BF16, shape);
+        let b = matrix([24, 40]);
+        for m in [0, 1, 137] {
+            assert_eq!(
+                bf16_gemm_nt_output_shape(&matrix([m, 40]), &b).unwrap(),
+                [m, 24]
+            );
+        }
+        assert!(bf16_gemm_nt_output_shape(&matrix([3, 48]), &b).is_err());
+        assert!(bf16_gemm_nt_output_shape(&matrix([3, 39]), &matrix([24, 39])).is_err());
+        assert!(bf16_gemm_nt_output_shape(&matrix([3, 40]), &matrix([7, 40])).is_err());
+        assert!(
+            bf16_gemm_nt_output_shape(
+                &matrix([3, 40]),
+                &TensorSpec {
+                    strides: [1, 24],
+                    ..b
+                }
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn scale_layout_f32_is_mn_major_and_tma_aligned() {
