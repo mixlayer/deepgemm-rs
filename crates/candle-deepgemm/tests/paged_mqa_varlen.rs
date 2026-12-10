@@ -11,7 +11,10 @@ fn paged_mqa_varlen_pairs_singletons_and_empty_requests() -> Result<()> {
         deepgemm::source_root().to_str().unwrap(),
         &std::env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".into()),
     )?;
-    if deepgemm::device_info()?.arch()? != deepgemm::Arch::Sm120 {
+    if !matches!(
+        deepgemm::device_info()?.arch()?,
+        deepgemm::Arch::Sm100 | deepgemm::Arch::Sm120
+    ) {
         return Ok(());
     }
     let (heads, dim, page, pages) = (16, 128, 64, 6);
