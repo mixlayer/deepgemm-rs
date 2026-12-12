@@ -19,6 +19,7 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_runtime.cc");
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_mqa.h");
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_mqa.cc");
+    println!("cargo:rerun-if-changed=csrc/deepgemm_raw_qsa.cc");
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_gemm.h");
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_gemm.cc");
     println!(
@@ -42,10 +43,14 @@ fn main() {
         .cpp(true)
         .std("c++17")
         .include(manifest_dir.join("csrc"))
+        .include(cuda_include.join("cccl"))
         .include(cuda_include)
+        .include(deepgemm_root.join("deep_gemm/include"))
+        .include(deepgemm_root.join("third-party/cutlass/include"))
         .file(manifest_dir.join("csrc").join("deepgemm_c_api.cc"))
         .file(manifest_dir.join("csrc").join("deepgemm_raw_runtime.cc"))
         .file(manifest_dir.join("csrc").join("deepgemm_raw_mqa.cc"))
+        .file(manifest_dir.join("csrc").join("deepgemm_raw_qsa.cc"))
         .file(manifest_dir.join("csrc").join("deepgemm_raw_gemm.cc"))
         .compile("deepgemm_c_api");
 }
@@ -128,32 +133,74 @@ fn validate_deepgemm_root(path: PathBuf, source: &str) -> PathBuf {
     );
     require_path(
         &root,
-        "deep_gemm/include/deep_gemm/impls/sm90_fp8_mqa_logits.cuh",
+        "deep_gemm/include/deep_gemm/legacy/impls/sm90_fp8_mqa_logits.cuh",
         source,
     );
     require_path(
         &root,
-        "deep_gemm/include/deep_gemm/impls/sm90_fp8_paged_mqa_logits.cuh",
+        "deep_gemm/include/deep_gemm/legacy/impls/sm90_fp8_paged_mqa_logits.cuh",
         source,
     );
     require_path(
         &root,
-        "deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh",
+        "deep_gemm/include/deep_gemm/legacy/impls/sm100_mqa_logits.cuh",
         source,
     );
     require_path(
         &root,
-        "deep_gemm/include/deep_gemm/impls/smxx_clean_logits.cuh",
+        "deep_gemm/include/deep_gemm/legacy/impls/smxx_clean_logits.cuh",
         source,
     );
     require_path(
         &root,
-        "deep_gemm/include/deep_gemm/scheduler/sm90_paged_mqa_logits.cuh",
+        "deep_gemm/include/deep_gemm/legacy/scheduler/sm90_paged_mqa_logits.cuh",
         source,
     );
     require_path(
         &root,
-        "deep_gemm/include/deep_gemm/scheduler/sm100_paged_mqa_logits.cuh",
+        "deep_gemm/include/deep_gemm/legacy/scheduler/sm100_paged_mqa_logits.cuh",
+        source,
+    );
+    for header in [
+        "deep_gemm/include/deep_gemm/impls/sm90_bf16_gemm.cuh",
+        "deep_gemm/include/deep_gemm/impls/sm100_bf16_gemm.cuh",
+        "deep_gemm/include/deep_gemm/impls/sm120_bf16_gemm.cuh",
+    ] {
+        require_path(&root, header, source);
+    }
+    require_path(
+        &root,
+        "deep_gemm/include/deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh",
+        source,
+    );
+    require_path(
+        &root,
+        "deep_gemm/include/deep_gemm/impls/sm120_split_k_reduce.cuh",
+        source,
+    );
+    require_path(
+        &root,
+        "deep_gemm/include/deep_gemm/legacy/impls/sm120_fp8_mqa_logits.cuh",
+        source,
+    );
+    require_path(
+        &root,
+        "deep_gemm/include/deep_gemm/legacy/impls/sm120_fp4_mqa_logits.cuh",
+        source,
+    );
+    require_path(
+        &root,
+        "deep_gemm/include/deep_gemm/impls/sm120_fp8_paged_mqa_logits.cuh",
+        source,
+    );
+    require_path(
+        &root,
+        "deep_gemm/include/deep_gemm/impls/sm120_fp4_paged_mqa_logits.cuh",
+        source,
+    );
+    require_path(
+        &root,
+        "deep_gemm/include/deep_gemm/scheduler/sm120_paged_mqa_logits.cuh",
         source,
     );
     require_path(
@@ -166,7 +213,11 @@ fn validate_deepgemm_root(path: PathBuf, source: &str) -> PathBuf {
         "third-party/cutlass/tools/util/include/cutlass/util/host_tensor.h",
         source,
     );
-    require_path(&root, "third-party/fmt/include/fmt/core.h", source);
+    require_path(
+        &root,
+        "third-party/deep_jit/include/deep_jit/backend/cuda/driver.hpp",
+        source,
+    );
 
     root
 }

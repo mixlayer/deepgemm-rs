@@ -262,13 +262,16 @@ std::pair<int, int> nvcc_version(const std::filesystem::path& nvcc) {
 
   const int major = std::stoi(match[1].str());
   const int minor = std::stoi(match[2].str());
-  if (major < 12 || (major == 12 && minor < 3)) {
-    throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, "DeepGEMM requires nvcc >= 12.3");
+  if (major < 12 || (major == 12 && minor < 9)) {
+    throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, "DeepGEMM requires nvcc >= 12.9");
   }
   return {major, minor};
 }
 
 std::string nvcc_arch(const DeviceInfo& info, bool supports_arch_family) {
+  if (info.major == 12 && (info.minor == 0 || info.minor == 1)) {
+    return "120f";
+  }
   if (info.major == 10 && info.minor != 1) {
     return supports_arch_family ? "100f" : "100a";
   }
@@ -455,8 +458,9 @@ void runtime_init(const std::string& deepgemm_root, const std::string& cuda_home
 
   const auto root = std::filesystem::weakly_canonical(deepgemm_root);
   const auto cuda = std::filesystem::weakly_canonical(cuda_home);
-  require_file(root / "deep_gemm/include/deep_gemm/scheduler/sm90_paged_mqa_logits.cuh", "DeepGEMM SM90 scheduler header");
-  require_file(root / "deep_gemm/include/deep_gemm/scheduler/sm100_paged_mqa_logits.cuh", "DeepGEMM SM100 scheduler header");
+  require_file(root / "deep_gemm/include/deep_gemm/legacy/scheduler/sm90_paged_mqa_logits.cuh", "DeepGEMM SM90 scheduler header");
+  require_file(root / "deep_gemm/include/deep_gemm/legacy/scheduler/sm100_paged_mqa_logits.cuh", "DeepGEMM SM100 scheduler header");
+  require_file(root / "deep_gemm/include/deep_gemm/scheduler/sm120_paged_mqa_logits.cuh", "DeepGEMM SM120 scheduler header");
   require_file(root / "third-party/cutlass/include/cutlass/cutlass.h", "CUTLASS header");
   require_file(cuda / "bin/nvcc", "CUDA nvcc");
 
@@ -549,7 +553,8 @@ std::shared_ptr<KernelRuntime> build_kernel(
   }
 
   const auto config = compiler_config();
-  const auto cache_key = name + "$$" + config.nvcc.string() + "$$" + config.flags + "$$" + code;
+  // Separate this kernel ABI from cached cubins built against DeepSeek headers.
+  const auto cache_key = "sgl-v0.2.9$$" + name + "$$" + config.nvcc.string() + "$$" + config.flags + "$$" + code;
   const auto hash = hex_u64(fnv1a64(cache_key));
   const auto dir_path = cache_root() / "cache" / ("kernel." + name + "." + hash);
   if (auto runtime = load_cached_kernel(name, cache_key, dir_path)) {

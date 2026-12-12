@@ -74,10 +74,14 @@ impl Default for MqaLogitsConfig {
 
 /// Allocates and generates DeepGEMM paged MQA scheduler metadata.
 ///
+/// With request IDs, flatten the queries to one token per row. Adjacent rows with the
+/// same ID must share a page table and have nondecreasing context lengths. Generate
+/// metadata from the same lengths and IDs used to score the batch.
+///
 /// Arguments:
 /// - `context_lens`: `I32 [batch_size, next_n]`
-/// - `indices`: optional SM100 varlen indices, `I32 [batch_size]`; requires `next_n == 1`
-/// - `block_kv`: KV page size. SM90 supports `64`; SM100 supports `32` or `64`.
+/// - `indices`: optional SM100/SM12x per-token request IDs, `I32 [batch_size]`; requires `next_n == 1`
+/// - `block_kv`: KV page size. SM90/SM12x support `64`; SM100 supports `32` or `64`.
 ///
 /// Returns a plan containing `schedule_meta`: `I32 [num_sms + 1, 2]`.
 pub fn paged_mqa_logits_plan(
@@ -229,7 +233,8 @@ pub fn fp8_fp4_mqa_logits(
         config.logits_dtype,
         q.device(),
     )?;
-    let logits = allocation.narrow(1, 0, layout.logical_shape[1])?;
+    let [rows, cols] = layout.logical_shape;
+    let logits = allocation.narrow(0, 0, rows)?.narrow(1, 0, cols)?;
 
     {
         let (q_storage, q_layout) = q.storage_and_layout();
@@ -361,7 +366,7 @@ pub fn fp8_fp4_mqa_logits(
 /// - `context_lens`: `I32 [batch_size, next_n]`
 /// - `block_table`: `I32 [batch_size, max_block_len]`
 /// - `plan.schedule_meta`: `I32 [num_sms + 1, 2]`, generated with `paged_mqa_logits_plan`
-/// - `indices`: optional SM100 varlen indices, `I32 [batch_size]`; requires `next_n == 1`
+/// - `indices`: optional SM100/SM12x per-token request IDs, `I32 [batch_size]`; requires `next_n == 1`
 ///
 /// Returns a padded-stride logits view shaped `[batch_size * next_n, max_context_len]`.
 pub fn fp8_fp4_paged_mqa_logits(
@@ -819,5 +824,149 @@ fn candle_to_deepgemm_dtype(dtype: CandleDType, name: &str) -> Result<DeepGemmDT
         CandleDType::U8 => Ok(DeepGemmDType::U8),
         CandleDType::F8E4M3 => Ok(DeepGemmDType::Fp8E4M3),
         dtype => invalid_arg(format!("{name} has unsupported dtype {dtype:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle::Device;
+
+    // Test the legacy MQA contract through both dense and paged public APIs,
+    // including the data-plus-scale page layout used by modeld's FP8 indexer.
+    #[test]
+    #[ignore = "requires CUDA and the DeepGEMM JIT toolchain"]
+    fn mqa_dense_and_paged_numerical_smoke() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let root = deepgemm::source_root().to_str().unwrap();
+        let cuda_home = std::env::var("CUDA_HOME")
+            .or_else(|_| std::env::var("CUDA_PATH"))
+            .unwrap_or_else(|_| "/usr/local/cuda".to_string());
+        deepgemm::init(root, &cuda_home)?;
+        let arch = deepgemm::device_info()?.arch()?;
+
+        // Six queries leave a partial four-query tile in the dense kernel.
+        let (queries, heads, kv_len, page_size) = (6usize, 32usize, 256usize, 64usize);
+        for fp4 in [false, true] {
+            if fp4 && arch == deepgemm::Arch::Sm90 {
+                continue;
+            }
+            let head_dim = if fp4 { 128 } else { 64 };
+            let physical_dim = if fp4 { head_dim / 2 } else { head_dim };
+            let (q, kv, q_scale, kv_scale, raw_one, scale_bytes) = if fp4 {
+                let packed_one = 0x7f7f7f7fi32;
+                (
+                    Tensor::from_vec(
+                        vec![0x22u8; queries * heads * physical_dim],
+                        (queries, heads, physical_dim),
+                        &device,
+                    )?,
+                    Tensor::from_vec(
+                        vec![0x22u8; kv_len * physical_dim],
+                        (kv_len, physical_dim),
+                        &device,
+                    )?,
+                    Some(Tensor::from_vec(
+                        vec![packed_one; queries * heads],
+                        (queries, heads),
+                        &device,
+                    )?),
+                    Tensor::from_vec(vec![packed_one; kv_len], kv_len, &device)?,
+                    0x22u8,
+                    packed_one.to_ne_bytes(),
+                )
+            } else {
+                let one = float8::F8E4M3::from_f32(1.0);
+                (
+                    Tensor::from_vec(
+                        vec![one; queries * heads * physical_dim],
+                        (queries, heads, physical_dim),
+                        &device,
+                    )?,
+                    Tensor::from_vec(
+                        vec![one; kv_len * physical_dim],
+                        (kv_len, physical_dim),
+                        &device,
+                    )?,
+                    None,
+                    Tensor::ones(kv_len, CandleDType::F32, &device)?,
+                    0x38u8,
+                    1.0f32.to_ne_bytes(),
+                )
+            };
+            let weights = Tensor::ones((queries, heads), CandleDType::F32, &device)?;
+            let start_values = [0i32, 5, 32, 96, 127, 197];
+            let end_values = [1i32, 127, 129, kv_len as i32, 191, 255];
+            let starts = Tensor::from_slice(&start_values, queries, &device)?;
+            let ends = Tensor::from_slice(&end_values, queries, &device)?;
+            let expected = (heads * head_dim) as f32;
+            let dense = fp8_fp4_mqa_logits(
+                &q,
+                q_scale.as_ref(),
+                &kv,
+                &kv_scale,
+                &weights,
+                &starts,
+                &ends,
+                MqaLogitsConfig::default(),
+            )?;
+            assert_eq!(dense.dims(), &[queries, kv_len]);
+            for (row, values) in dense.to_vec2::<f32>()?.iter().enumerate() {
+                for (column, value) in values.iter().enumerate() {
+                    if (start_values[row] as usize..end_values[row] as usize).contains(&column) {
+                        assert_eq!(*value, expected);
+                    } else {
+                        assert_eq!(*value, f32::NEG_INFINITY);
+                    }
+                }
+            }
+
+            let pages = kv_len / page_size;
+            let mut page = vec![raw_one; page_size * physical_dim];
+            for _ in 0..page_size {
+                page.extend_from_slice(&scale_bytes);
+            }
+            let cache = Tensor::from_vec(
+                page.repeat(pages),
+                (pages, page_size, 1, physical_dim + 4),
+                &device,
+            )?;
+            for next_n in [1, 2] {
+                let batch_size = queries / next_n;
+                let context_lens = ends.reshape((batch_size, next_n))?;
+                let plan = paged_mqa_logits_plan(&context_lens, None, page_size)?;
+                let block_table = Tensor::from_vec(
+                    (0..pages as i32).collect::<Vec<_>>().repeat(batch_size),
+                    (batch_size, pages),
+                    &device,
+                )?;
+                let paged_q = q.reshape((batch_size, next_n, heads, physical_dim))?;
+                let paged_q_scale = q_scale
+                    .as_ref()
+                    .map(|s| s.reshape((batch_size, next_n, heads)))
+                    .transpose()?;
+                let paged = fp8_fp4_paged_mqa_logits(
+                    &paged_q,
+                    paged_q_scale.as_ref(),
+                    &cache,
+                    &weights,
+                    &context_lens,
+                    &block_table,
+                    &plan,
+                    None,
+                    PagedMqaLogitsConfig::new(kv_len),
+                )?;
+                for (row, values) in paged.to_vec2::<f32>()?.iter().enumerate() {
+                    assert!(
+                        values[..end_values[row] as usize]
+                            .iter()
+                            .all(|v| *v == expected)
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }

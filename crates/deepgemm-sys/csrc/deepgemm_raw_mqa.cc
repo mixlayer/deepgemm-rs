@@ -202,12 +202,12 @@ std::string sm90_mqa_logits_code(
     deepgemm_dtype_t logits_dtype) {
   std::ostringstream code;
   code
-      << "#include <deep_gemm/impls/sm90_fp8_mqa_logits.cuh>\n\n"
-      << "using namespace deep_gemm;\n\n"
+      << "#include <deep_gemm/legacy/impls/sm90_fp8_mqa_logits.cuh>\n\n"
+      << "using namespace deep_gemm::legacy;\n\n"
       << "static void __instantiate_kernel() {\n"
       << "    auto ptr = reinterpret_cast<void*>(&sm90_fp8_mqa_logits<\n"
       << "        " << num_heads << ", " << head_dim << ",\n"
-      << "        " << bool_literal(is_compressed_logits) << ",\n"
+      << "        " << bool_literal(is_compressed_logits) << ", false,\n"
       << "        " << block_q << ", " << block_kv << ",\n"
       << "        " << num_q_stages << ", " << num_kv_stages << ",\n"
       << "        " << num_sms << ",\n"
@@ -215,6 +215,21 @@ std::string sm90_mqa_logits_code(
       << "        " << kernel_dtype_name(logits_dtype) << "\n"
       << "    >);\n"
       << "};\n";
+  return code.str();
+}
+
+std::string sm120_mqa_logits_code(
+    bool is_fp4, int num_heads, int head_dim, bool compressed,
+    int block_q, int num_kv_stages, int num_sms, deepgemm_dtype_t logits_dtype) {
+  const char* name = is_fp4 ? "sm120_fp4_mqa_logits" : "sm120_fp8_mqa_logits";
+  std::ostringstream code;
+  code << "#include <deep_gemm/legacy/impls/" << name << ".cuh>\n"
+       << "using namespace deep_gemm::legacy;\n"
+       << "static void __instantiate_kernel() {\n"
+       << "  auto ptr = reinterpret_cast<void*>(&" << name << "<"
+       << num_heads << ", " << head_dim << ", " << bool_literal(compressed) << ", "
+       << block_q << ", 128, 2, " << num_kv_stages << ", " << num_sms
+       << ", 128, 256, " << kernel_dtype_name(logits_dtype) << ">);\n}\n";
   return code.str();
 }
 
@@ -234,19 +249,18 @@ std::string sm100_mqa_logits_code(
     deepgemm_dtype_t weights_dtype) {
   std::ostringstream code;
   code
-      << "#include <deep_gemm/impls/sm100_mqa_logits.cuh>\n\n"
-      << "using namespace deep_gemm;\n\n"
+      << "#include <deep_gemm/legacy/impls/sm100_mqa_logits.cuh>\n\n"
+      << "using namespace deep_gemm::legacy;\n\n"
       << "static void __instantiate_kernel() {\n"
       << "    auto ptr = reinterpret_cast<void*>(&sm100_mqa_logits<\n"
-      << "        " << bool_literal(is_fp4) << ",\n"
       << "        " << num_heads << ", " << head_dim << ",\n"
-      << "        " << bool_literal(is_compressed_logits) << ",\n"
+      << "        " << bool_literal(is_fp4) << ", " << bool_literal(is_compressed_logits) << ", false, false,\n"
       << "        " << block_q << ", " << split_kv << ",\n"
       << "        " << num_q_stages << ", " << num_kv_stages << ",\n"
       << "        " << num_sms << ",\n"
       << "        " << num_specialized_threads << ", " << num_math_threads << ",\n"
-      << "        " << kernel_dtype_name(logits_dtype) << ",\n"
-      << "        " << (weights_dtype == DEEPGEMM_DTYPE_BF16 ? "cutlass::bfloat16_t" : "float") << "\n"
+      << "        " << (is_fp4 ? "cutlass::float_e2m1_t" : "cutlass::float_e4m3_t") << ", " << kernel_dtype_name(logits_dtype) << ",\n"
+      << "        " << (weights_dtype == DEEPGEMM_DTYPE_BF16 ? "__nv_bfloat16" : "float") << "\n"
       << "    >);\n"
       << "};\n";
   return code.str();
@@ -259,8 +273,8 @@ std::string clean_logits_code(
     deepgemm_dtype_t logits_dtype) {
   std::ostringstream code;
   code
-      << "#include <deep_gemm/impls/smxx_clean_logits.cuh>\n\n"
-      << "using namespace deep_gemm;\n\n"
+      << "#include <deep_gemm/legacy/impls/smxx_clean_logits.cuh>\n\n"
+      << "using namespace deep_gemm::legacy;\n\n"
       << "static void __instantiate_kernel() {\n"
       << "    auto ptr = reinterpret_cast<void*>(&smxx_clean_logits<\n"
       << "        " << next_n << ", " << block_kv << ", " << num_warps << ", "
@@ -270,17 +284,20 @@ std::string clean_logits_code(
   return code.str();
 }
 
-std::string sm90_metadata_code(
+std::string sm90_sm120_metadata_code(
     int aligned_batch_size,
     int split_kv,
     int num_sms,
-    bool is_varlen) {
+    bool is_varlen,
+    bool sm120) {
   std::ostringstream code;
   code
-      << "#include <deep_gemm/scheduler/sm90_paged_mqa_logits.cuh>\n\n"
-      << "using namespace deep_gemm;\n\n"
+      << "#include <deep_gemm/" << (sm120 ? "" : "legacy/") << "scheduler/"
+      << (sm120 ? "sm120_paged_mqa_logits.cuh" : "sm90_paged_mqa_logits.cuh") << ">\n\n"
+      << "using namespace deep_gemm" << (sm120 ? "" : "::legacy") << ";\n\n"
       << "static void __instantiate_kernel() {\n"
-      << "    auto ptr = reinterpret_cast<void*>(&sched::sm90_paged_mqa_logits_metadata<\n"
+      << "    auto ptr = reinterpret_cast<void*>(&sched::"
+      << (sm120 ? "sm120_paged_mqa_logits_metadata" : "sm90_paged_mqa_logits_metadata") << "<\n"
       << "        " << aligned_batch_size << ", " << split_kv << ", " << num_sms << ", "
       << bool_literal(is_varlen) << "\n"
       << "    >);\n"
@@ -296,18 +313,18 @@ std::string sm100_metadata_code(
     int num_sms) {
   std::ostringstream code;
   code
-      << "#include <deep_gemm/scheduler/sm100_paged_mqa_logits.cuh>\n\n"
-      << "using namespace deep_gemm;\n\n"
+      << "#include <deep_gemm/legacy/scheduler/sm100_paged_mqa_logits.cuh>\n\n"
+      << "using namespace deep_gemm::legacy;\n\n"
       << "static void __instantiate_kernel() {\n"
       << "    auto ptr = reinterpret_cast<void*>(&sched::sm100_paged_mqa_logits_metadata<\n"
       << "        " << next_n << ", " << bool_literal(is_context_lens_2d) << ", "
-      << bool_literal(is_varlen) << ", 1, " << split_kv << ", " << num_sms << "\n"
+      << bool_literal(is_varlen) << ", " << split_kv << ", " << num_sms << "\n"
       << "    >);\n"
       << "};\n";
   return code.str();
 }
 
-std::string sm90_paged_mqa_logits_code(
+std::string sm90_sm120_paged_mqa_logits_code(
     int next_n,
     int num_heads,
     int head_dim,
@@ -319,13 +336,15 @@ std::string sm90_paged_mqa_logits_code(
     int split_kv,
     int num_specialized_threads,
     int num_math_threads,
-    deepgemm_dtype_t logits_dtype) {
+    deepgemm_dtype_t logits_dtype,
+    const char* kernel_name,
+    bool sm120) {
   std::ostringstream code;
   code
-      << "#include <deep_gemm/impls/sm90_fp8_paged_mqa_logits.cuh>\n\n"
-      << "using namespace deep_gemm;\n\n"
+      << "#include <deep_gemm/" << (sm120 ? "" : "legacy/") << "impls/" << kernel_name << ".cuh>\n\n"
+      << "using namespace deep_gemm" << (sm120 ? "" : "::legacy") << ";\n\n"
       << "static void __instantiate_kernel() {\n"
-      << "    auto ptr = reinterpret_cast<void*>(&sm90_fp8_paged_mqa_logits<\n"
+      << "    auto ptr = reinterpret_cast<void*>(&" << kernel_name << "<\n"
       << "        " << next_n << ", " << num_heads << ",\n"
       << "        " << head_dim << ", " << block_kv << ",\n"
       << "        " << bool_literal(is_context_lens_2d) << ", "
@@ -357,20 +376,19 @@ std::string sm100_paged_mqa_logits_code(
     deepgemm_dtype_t weights_dtype) {
   std::ostringstream code;
   code
-      << "#include <deep_gemm/impls/sm100_mqa_logits.cuh>\n\n"
-      << "using namespace deep_gemm;\n\n"
+      << "#include <deep_gemm/legacy/impls/sm100_mqa_logits.cuh>\n\n"
+      << "using namespace deep_gemm::legacy;\n\n"
       << "static void __instantiate_kernel() {\n"
       << "    auto ptr = reinterpret_cast<void*>(&sm100_paged_mqa_logits<\n"
-      << "        " << bool_literal(is_fp4) << ",\n"
       << "        " << tokens_per_request << ", " << num_heads << ",\n"
       << "        " << head_dim << ", " << page_kv << ",\n"
-      << "        " << bool_literal(is_context_lens_2d) << ", "
+      << "        " << bool_literal(is_fp4) << ", " << bool_literal(is_context_lens_2d) << ", "
       << bool_literal(is_varlen) << ",\n"
       << "        " << num_q_stages << ", " << num_kv_stages << ",\n"
       << "        " << split_kv << ", " << splits_per_chunk << ",\n"
       << "        " << num_specialized_threads << ", " << num_math_threads << ",\n"
-      << "        " << kernel_dtype_name(logits_dtype) << ",\n"
-      << "        " << (weights_dtype == DEEPGEMM_DTYPE_BF16 ? "cutlass::bfloat16_t" : "float") << "\n"
+      << "        " << (is_fp4 ? "cutlass::float_e2m1_t" : "cutlass::float_e4m3_t") << ", " << kernel_dtype_name(logits_dtype) << ",\n"
+      << "        " << (weights_dtype == DEEPGEMM_DTYPE_BF16 ? "__nv_bfloat16" : "float") << "\n"
       << "    >);\n"
       << "};\n";
   return code.str();
@@ -429,7 +447,7 @@ void launch_clean_logits(
       logits);
 }
 
-void launch_sm90_fp8_mqa_logits(
+void launch_sm90_sm120_mqa_logits(
     const deepgemm_mqa_logits_params_t& params,
     int seq_len,
     int seq_len_kv,
@@ -438,11 +456,14 @@ void launch_sm90_fp8_mqa_logits(
     int block_q,
     int block_kv,
     int64_t stride_logits,
-    int num_sms) {
+    int num_sms,
+    bool sm120 = false) {
+  const bool is_fp4 = params.has_q_scale;
   constexpr int num_specialized_threads = 128;
-  constexpr int num_q_stages = 3;
-  constexpr int num_kv_stages = 3;
-  constexpr int num_math_threads = 512;
+  const int num_q_stages = sm120 ? 2 : 3;
+  const int num_kv_stages = is_fp4 ? 5 : 3;
+  const int num_math_threads = sm120 ? 256 : 512;
+  const int head_bytes = is_fp4 ? head_dim / 2 : head_dim;
   const bool is_compressed_logits = params.max_seqlen_k > 0;
 
   const auto tensor_map_q = make_tma_2d_desc(
@@ -452,8 +473,8 @@ void launch_sm90_fp8_mqa_logits(
       seq_len * num_heads,
       head_dim,
       block_q * num_heads,
-      head_dim,
-      head_dim);
+      head_bytes,
+      head_bytes, 0, false, false);
   const auto tensor_map_kv = make_tma_2d_desc(
       params.kv.data,
       params.kv.dtype,
@@ -461,8 +482,8 @@ void launch_sm90_fp8_mqa_logits(
       seq_len_kv,
       head_dim,
       block_kv,
-      head_dim,
-      head_dim);
+      head_bytes,
+      head_bytes, 0, false, false);
   const auto tensor_map_kv_scales = make_tma_2d_desc(
       params.kv_scale.data,
       params.kv_scale.dtype,
@@ -482,21 +503,28 @@ void launch_sm90_fp8_mqa_logits(
       as_i32(params.weights.stride[0], "weights stride"),
       0);
 
-  const int smem_q_size_per_stage = block_q * num_heads * head_dim * static_cast<int>(dtype_element_size(params.q.dtype));
+  const int smem_q_size_per_stage = block_q * num_heads * head_bytes;
   const int smem_weight_size_per_stage = block_q * num_heads * static_cast<int>(dtype_element_size(params.weights.dtype));
-  const int smem_kv_size_per_stage = block_kv * head_dim * static_cast<int>(dtype_element_size(params.kv.dtype));
+  const int smem_kv_size_per_stage = block_kv * head_bytes;
   const int kv_scale_size_per_stage = block_kv * static_cast<int>(dtype_element_size(params.kv_scale.dtype));
   int smem_size = 0;
   smem_size += num_q_stages * smem_q_size_per_stage;
   smem_size += num_kv_stages * smem_kv_size_per_stage;
   smem_size += num_q_stages * smem_weight_size_per_stage;
   smem_size += num_kv_stages * kv_scale_size_per_stage;
-  smem_size += (num_q_stages * 2 + num_kv_stages * 2 + (num_math_threads / 128) * 2) * 8;
-  smem_size += 4;
+  smem_size += (num_q_stages * 2 + num_kv_stages * 2 +
+      (sm120 ? 0 : (num_math_threads / 128) * 2)) * 8;
+  if (is_fp4) {
+    smem_size += num_q_stages * block_q * num_heads * 4;
+  } else {
+    smem_size += 4;
+  }
 
   const auto runtime = build_kernel(
-      "sm90_fp8_mqa_logits",
-      sm90_mqa_logits_code(
+      sm120 ? (is_fp4 ? "sm120_fp4_mqa_logits" : "sm120_fp8_mqa_logits") : "sm90_fp8_mqa_logits",
+      sm120 ? sm120_mqa_logits_code(is_fp4, num_heads, head_dim, is_compressed_logits,
+                                   block_q, num_kv_stages, num_sms, params.logits.dtype)
+            : sm90_mqa_logits_code(
           num_heads,
           head_dim,
           is_compressed_logits,
@@ -519,9 +547,36 @@ void launch_sm90_fp8_mqa_logits(
 
   LaunchArgs launch_args;
   launch_args.grid_x = num_sms;
+  if (sm120 && !is_fp4) {
+    const int q_blocks = (seq_len + block_q - 1) / block_q;
+    const int kv_blocks = (seq_len_kv + block_kv - 1) / block_kv;
+    if (q_blocks < num_sms && kv_blocks > 1) {
+      const int max_splits = std::max(1, std::min(num_sms / q_blocks + 1, kv_blocks / 4));
+      double best_cost = 1e30;
+      for (int split = 1; split <= max_splits; ++split) {
+        const double cost = static_cast<double>((q_blocks * split + num_sms - 1) / num_sms) / split;
+        if (cost < best_cost) {
+          best_cost = cost;
+          launch_args.grid_y = split;
+        }
+      }
+    }
+  }
   launch_args.num_threads = num_specialized_threads + num_math_threads;
   launch_args.smem_size = smem_size;
   launch_args.enable_pdl = pdl_enabled();
+
+  if (is_fp4) {
+    const auto tensor_map_sf_q = make_tma_2d_desc(
+        params.q_scale.data, params.q_scale.dtype, num_heads, seq_len,
+        num_heads, block_q, as_i32(params.q_scale.stride[0], "q_scale stride"), 0);
+    launch_kernel(
+        runtime, reinterpret_cast<CUstream>(params.stream), launch_args,
+        seq_len_arg, seq_len_kv_arg, max_seqlen_k_arg, stride_logits_arg,
+        cu_seq_len_k_start, cu_seq_len_k_end, logits,
+        tensor_map_q, tensor_map_sf_q, tensor_map_kv, tensor_map_kv_scales, tensor_map_weights);
+    return;
+  }
 
   launch_kernel(
       runtime,
@@ -685,6 +740,7 @@ void launch_sm100_mqa_logits(
       stride_logits_arg,
       cu_seq_len_k_start,
       cu_seq_len_k_end,
+      static_cast<const uint32_t*>(nullptr),
       logits,
       tensor_map_q,
       tensor_map_sf_q,
@@ -693,20 +749,21 @@ void launch_sm100_mqa_logits(
       tensor_map_weights);
 }
 
-void launch_sm90_metadata(
+void launch_sm90_sm120_metadata(
     const deepgemm_paged_mqa_logits_metadata_params_t& params,
     int batch_size,
     int next_n,
     int num_sms,
-    bool is_varlen) {
-  constexpr int split_kv = 256;
+    bool is_varlen,
+    bool sm120 = false) {
+  const int split_kv = sm120 ? 128 : 256;
   constexpr int num_threads = 32;
   const int aligned_batch_size = as_i32(align_i64_or_throw(batch_size, 32, "batch_size"), "aligned_batch_size");
-  const int num_smem_ints = is_varlen ? 3 * aligned_batch_size + 1 : aligned_batch_size;
+  const int64_t num_smem_ints = is_varlen ? 3LL * aligned_batch_size + 1 : aligned_batch_size;
 
+  const char* kernel_name = sm120 ? "sm120_paged_mqa_logits_metadata" : "sm90_paged_mqa_logits_metadata";
   const auto runtime = build_kernel(
-      "sm90_paged_mqa_logits_metadata",
-      sm90_metadata_code(aligned_batch_size, split_kv, num_sms, is_varlen));
+      kernel_name, sm90_sm120_metadata_code(aligned_batch_size, split_kv, num_sms, is_varlen, sm120));
 
   const uint32_t batch_size_arg = static_cast<uint32_t>(batch_size);
   const uint32_t next_n_arg = static_cast<uint32_t>(next_n);
@@ -717,9 +774,17 @@ void launch_sm90_metadata(
   LaunchArgs launch_args;
   launch_args.grid_x = 1;
   launch_args.num_threads = num_threads;
-  launch_args.smem_size = num_smem_ints * static_cast<int>(sizeof(uint32_t));
+  launch_args.smem_size = as_i32(num_smem_ints * sizeof(uint32_t), "metadata shared memory");
   launch_args.enable_pdl = pdl_enabled();
 
+  if (sm120) {
+    const auto num_next_n_atoms = static_cast<uint32_t>((next_n + 1) / 2);
+    launch_kernel(
+        runtime, reinterpret_cast<CUstream>(params.stream), launch_args,
+        batch_size_arg, next_n_arg, is_context_lens_2d, num_next_n_atoms,
+        context_lens, indices, schedule_meta);
+    return;
+  }
   launch_kernel(
       runtime,
       reinterpret_cast<CUstream>(params.stream),
@@ -739,7 +804,7 @@ void launch_sm100_metadata(
     int num_sms,
     bool is_varlen) {
   constexpr int split_kv = 256;
-  constexpr int num_threads = 256;
+  constexpr int num_threads = 1024;
 
   const auto runtime = build_kernel(
       "sm100_paged_mqa_logits_metadata",
@@ -753,7 +818,7 @@ void launch_sm100_metadata(
   LaunchArgs launch_args;
   launch_args.grid_x = 1;
   launch_args.num_threads = num_threads;
-  launch_args.smem_size = 2 * batch_size * static_cast<int>(sizeof(uint32_t));
+  launch_args.smem_size = ((is_varlen ? 2 : 1) * batch_size + num_threads / 32 + 1) * static_cast<int>(sizeof(uint32_t));
   launch_args.enable_pdl = pdl_enabled();
 
   launch_kernel(
@@ -767,7 +832,7 @@ void launch_sm100_metadata(
       schedule_meta);
 }
 
-void launch_sm90_fp8_paged_mqa_logits(
+void launch_sm90_sm120_paged_mqa_logits(
     const deepgemm_paged_mqa_logits_params_t& params,
     int batch_size,
     int next_n,
@@ -777,20 +842,23 @@ void launch_sm90_fp8_paged_mqa_logits(
     int block_kv,
     int64_t stride_logits,
     int block_table_stride,
-    int num_sms) {
+    int num_sms,
+    bool sm120 = false) {
   constexpr int num_specialized_threads = 128;
   constexpr int mma_m = 64;
-  constexpr int split_kv = 256;
-  constexpr int num_q_stages = 3;
+  const bool is_fp4 = params.has_q_scale;
+  const int head_bytes = is_fp4 ? head_dim / 2 : head_dim;
+  const int split_kv = sm120 ? 128 : 256;
+  const int num_q_stages = sm120 ? 2 : 3;
   constexpr int num_kv_stages = 3;
   const int num_math_warp_groups = split_kv / mma_m;
   const int num_math_threads = num_math_warp_groups * 128;
   const bool is_context_lens_2d = true;
-  const bool is_varlen = false;
-  const int next_n_atom = next_n >= 2 ? 2 : 1;
+  const bool is_varlen = params.has_indices;
+  const int next_n_atom = (is_varlen || next_n >= 2) ? 2 : 1;
 
   const int kv_cache_stride_bytes = as_i32(params.fused_kv_cache.stride[0], "fused_kv_cache stride(0)");
-  const auto* kv_scale_data = byte_ptr(params.fused_kv_cache.data) + block_kv * head_dim;
+  const auto* kv_scale_data = byte_ptr(params.fused_kv_cache.data) + block_kv * head_bytes;
 
   const auto tensor_map_q = make_tma_2d_desc(
       params.q.data,
@@ -800,22 +868,22 @@ void launch_sm90_fp8_paged_mqa_logits(
       head_dim,
       next_n_atom * num_heads,
       as_i32(params.q.stride[2], "q stride(2)"),
-      head_dim);
+      head_bytes, 0, false, false);
   const auto tensor_map_kv = make_tma_3d_desc(
       params.fused_kv_cache.data,
-      DEEPGEMM_DTYPE_FP8_E4M3,
+      params.q.dtype,
       head_dim,
       block_kv,
       num_kv_blocks,
       head_dim,
       block_kv,
       1,
-      head_dim,
+      head_bytes,
       kv_cache_stride_bytes,
-      head_dim);
+      head_bytes, 0, false, false);
   const auto tensor_map_kv_scales = make_tma_2d_desc(
       kv_scale_data,
-      DEEPGEMM_DTYPE_F32,
+      is_fp4 ? DEEPGEMM_DTYPE_PACKED_UE8M0 : DEEPGEMM_DTYPE_F32,
       block_kv,
       num_kv_blocks,
       block_kv,
@@ -832,33 +900,36 @@ void launch_sm90_fp8_paged_mqa_logits(
       as_i32(params.weights.stride[0], "weights stride(0)"),
       0);
 
-  const int swizzle_alignment = head_dim * 8;
+  const int swizzle_alignment = head_bytes * 8;
   const int smem_q_size_per_stage =
-      next_n * num_heads * head_dim * static_cast<int>(dtype_element_size(params.q.dtype));
+      next_n_atom * num_heads * head_bytes;
   const int aligned_smem_weight_size_per_stage = as_i32(
       align_i64(
-          next_n * num_heads * static_cast<int>(dtype_element_size(params.weights.dtype)),
+          next_n_atom * num_heads * static_cast<int>(dtype_element_size(params.weights.dtype)),
           swizzle_alignment),
       "aligned SM90 paged weights smem size");
   const int smem_q_pipe_size =
-      num_q_stages * (smem_q_size_per_stage + aligned_smem_weight_size_per_stage) +
+      num_q_stages * (smem_q_size_per_stage + aligned_smem_weight_size_per_stage * (is_fp4 ? 2 : 1)) +
       as_i32(align_i64(num_q_stages * 8 * 2, swizzle_alignment), "SM90 paged q barrier smem size");
   const int smem_kv_size_per_stage =
-      block_kv * head_dim * static_cast<int>(dtype_element_size(DEEPGEMM_DTYPE_FP8_E4M3));
+      block_kv * head_bytes;
   const int aligned_smem_kv_scale_size_per_stage = as_i32(
       align_i64(block_kv * static_cast<int>(sizeof(float)), swizzle_alignment),
       "aligned SM90 paged kv scale smem size");
   const int smem_kv_pipe_size =
       num_kv_stages * (smem_kv_size_per_stage + aligned_smem_kv_scale_size_per_stage) +
       as_i32(align_i64(num_kv_stages * 8 * 2, swizzle_alignment), "SM90 paged kv barrier smem size");
-  const int smem_umma_barriers = num_math_warp_groups * 2 * 8;
+  const int smem_umma_barriers = sm120 ? 0 : num_math_warp_groups * 2 * 8;
   const int smem_tmem_ptr = 4;
   const int smem_size =
       smem_q_pipe_size + num_math_warp_groups * smem_kv_pipe_size + smem_umma_barriers + smem_tmem_ptr;
 
+  const char* kernel_name = sm120
+      ? (is_fp4 ? "sm120_fp4_paged_mqa_logits" : "sm120_fp8_paged_mqa_logits")
+      : "sm90_fp8_paged_mqa_logits";
   const auto runtime = build_kernel(
-      "sm90_fp8_paged_mqa_logits",
-      sm90_paged_mqa_logits_code(
+      kernel_name,
+      sm90_sm120_paged_mqa_logits_code(
           next_n,
           num_heads,
           head_dim,
@@ -870,7 +941,7 @@ void launch_sm90_fp8_paged_mqa_logits(
           split_kv,
           num_specialized_threads,
           num_math_threads,
-          params.logits.dtype));
+          params.logits.dtype, kernel_name, sm120));
 
   const uint32_t batch_size_arg = static_cast<uint32_t>(batch_size);
   const uint32_t stride_logits_arg = static_cast<uint32_t>(stride_logits);
@@ -878,7 +949,7 @@ void launch_sm90_fp8_paged_mqa_logits(
   const auto* context_lens = reinterpret_cast<const uint32_t*>(params.context_lens.data);
   auto* logits = params.logits.data;
   const auto* block_table = reinterpret_cast<const uint32_t*>(params.block_table.data);
-  const uint32_t* indices = nullptr;
+  const auto* indices = is_varlen ? static_cast<const uint32_t*>(params.indices.data) : nullptr;
   const auto* schedule_meta = reinterpret_cast<const uint32_t*>(params.schedule_meta.data);
 
   LaunchArgs launch_args;
@@ -886,6 +957,18 @@ void launch_sm90_fp8_paged_mqa_logits(
   launch_args.num_threads = num_specialized_threads + num_math_threads;
   launch_args.smem_size = smem_size;
   launch_args.enable_pdl = pdl_enabled();
+
+  if (is_fp4) {
+    const auto tensor_map_sf_q = make_tma_2d_desc(
+        params.q_scale.data, params.q_scale.dtype, num_heads, batch_size * next_n,
+        num_heads, next_n_atom, as_i32(params.q_scale.stride[1], "q_scale stride"), 0);
+    launch_kernel(
+        runtime, reinterpret_cast<CUstream>(params.stream), launch_args,
+        batch_size_arg, stride_logits_arg, block_table_stride_arg, context_lens,
+        logits, block_table, indices, schedule_meta, tensor_map_q, tensor_map_sf_q,
+        tensor_map_kv, tensor_map_kv_scales, tensor_map_weights);
+    return;
+  }
 
   launch_kernel(
       runtime,
@@ -1149,7 +1232,7 @@ void launch_fp8_fp4_mqa_logits(
 
   if (device.major == 9) {
     if (is_fp4) {
-      throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, "FP4 MQA logits require SM100");
+      throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, "FP4 MQA logits require SM100 or SM12x");
     }
     if (params.weights.dtype != DEEPGEMM_DTYPE_F32) {
       throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "SM90 MQA logits require f32 weights");
@@ -1159,7 +1242,7 @@ void launch_fp8_fp4_mqa_logits(
       throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "unsupported SM90 MQA logits shape");
     }
     const int num_sms = effective_num_sms();
-    launch_sm90_fp8_mqa_logits(
+    launch_sm90_sm120_mqa_logits(
         params,
         seq_len,
         seq_len_kv,
@@ -1207,8 +1290,23 @@ void launch_fp8_fp4_mqa_logits(
     return;
   }
 
+  if (device.major == 12 && (device.minor == 0 || device.minor == 1)) {
+    if (params.weights.dtype != DEEPGEMM_DTYPE_F32 ||
+        (num_heads != 16 && num_heads != 32 && num_heads != 64) ||
+        (is_fp4 ? head_dim != 128 : (head_dim != 32 && head_dim != 64 && head_dim != 128))) {
+      throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "unsupported SM12x MQA shape or weights dtype");
+    }
+    const int num_sms = effective_num_sms();
+    launch_sm90_sm120_mqa_logits(params, seq_len, seq_len_kv, num_heads,
+        head_dim, block_q, 128, stride_logits, num_sms, true);
+    if (params.clean_logits) {
+      launch_clean_logits(params, seq_len, seq_len_kv, stride_logits, num_sms);
+    }
+    return;
+  }
+
   std::ostringstream message;
-  message << "MQA logits supports SM90 or SM100, got compute capability "
+  message << "MQA logits supports SM90, SM100 or SM12x, got compute capability "
           << device.major << "." << device.minor;
   throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, message.str());
 }
@@ -1246,7 +1344,7 @@ void launch_paged_mqa_logits_metadata(
     if (block_kv != 64) {
       throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "SM90 paged metadata requires block_kv == 64");
     }
-    launch_sm90_metadata(params, batch_size, next_n, num_sms, false);
+    launch_sm90_sm120_metadata(params, batch_size, next_n, num_sms, false);
     return;
   }
 
@@ -1261,8 +1359,17 @@ void launch_paged_mqa_logits_metadata(
     return;
   }
 
+  if (device.major == 12 && (device.minor == 0 || device.minor == 1)) {
+    if (block_kv != 64 || (next_n != 1 && (is_varlen || next_n != 2))) {
+      throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT,
+          "SM12x paged metadata requires 64-token pages and next_n 1 (or 2 for fixed batches)");
+    }
+    launch_sm90_sm120_metadata(params, batch_size, next_n, num_sms, is_varlen, true);
+    return;
+  }
+
   std::ostringstream message;
-  message << "paged MQA metadata supports SM90 or SM100, got compute capability "
+  message << "paged MQA metadata supports SM90, SM100 or SM12x, got compute capability "
           << device.major << "." << device.minor;
   throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, message.str());
 }
@@ -1397,7 +1504,7 @@ void launch_fp8_fp4_paged_mqa_logits(
 
   if (device.major == 9) {
     if (is_fp4) {
-      throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, "FP4 paged MQA logits require SM100");
+      throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, "FP4 paged MQA logits require SM100 or SM12x");
     }
     if (is_varlen) {
       throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, "SM90 paged MQA logits do not support varlen indices");
@@ -1415,7 +1522,7 @@ void launch_fp8_fp4_paged_mqa_logits(
         (head_dim != 32 && head_dim != 64 && head_dim != 128)) {
       throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "unsupported SM90 paged MQA logits shape");
     }
-    launch_sm90_fp8_paged_mqa_logits(
+    launch_sm90_sm120_paged_mqa_logits(
         params,
         batch_size,
         next_n,
@@ -1464,8 +1571,20 @@ void launch_fp8_fp4_paged_mqa_logits(
     return;
   }
 
+  if (device.major == 12 && (device.minor == 0 || device.minor == 1)) {
+    if (block_kv != 64 || (next_n != 1 && (is_varlen || next_n != 2)) ||
+        params.weights.dtype != DEEPGEMM_DTYPE_F32 ||
+        (num_heads != 16 && num_heads != 32 && num_heads != 64) ||
+        (is_fp4 ? head_dim != 128 : (head_dim != 32 && head_dim != 64 && head_dim != 128))) {
+      throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "unsupported SM12x paged MQA shape or weights dtype");
+    }
+    launch_sm90_sm120_paged_mqa_logits(params, batch_size, next_n, num_heads,
+        head_dim, num_kv_blocks, block_kv, stride_logits, block_table_stride, num_sms, true);
+    return;
+  }
+
   std::ostringstream message;
-  message << "paged MQA logits supports SM90 or SM100, got compute capability "
+  message << "paged MQA logits supports SM90, SM100 or SM12x, got compute capability "
           << device.major << "." << device.minor;
   throw_status(DEEPGEMM_STATUS_UNSUPPORTED_ARCH, message.str());
 }

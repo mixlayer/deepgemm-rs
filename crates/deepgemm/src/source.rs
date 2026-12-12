@@ -9,8 +9,8 @@ pub struct SourceLayout {
     pub deep_gemm_include: PathBuf,
     /// Vendored CUTLASS include directory.
     pub cutlass_include: PathBuf,
-    /// Vendored fmt include directory.
-    pub fmt_include: PathBuf,
+    /// Vendored DeepJIT include directory.
+    pub deep_jit_include: PathBuf,
     /// DeepGEMM C++ API implementation directory.
     pub csrc: PathBuf,
 }
@@ -27,7 +27,7 @@ pub fn source_layout() -> SourceLayout {
         root: root.to_path_buf(),
         deep_gemm_include: root.join("deep_gemm").join("include"),
         cutlass_include: root.join("third-party").join("cutlass").join("include"),
-        fmt_include: root.join("third-party").join("fmt").join("include"),
+        deep_jit_include: root.join("third-party").join("deep_jit").join("include"),
         csrc: root.join("csrc"),
     }
 }

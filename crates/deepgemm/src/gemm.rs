@@ -3,6 +3,62 @@ use crate::{
     tensor::{i64_to_isize, i64_to_usize, require_contiguous, require_dtype, usize_to_i64},
 };
 
+/// Dense BF16 GEMM on SM90, SM100, and SM120/SM121. Computes `d[m,n] = a[m,k] @ b[n,k].T`.
+#[derive(Debug, Copy, Clone)]
+pub struct Bf16GemmNtLaunch {
+    pub a: TensorArg<2>,
+    pub b: TensorArg<2>,
+    pub d: TensorOut<2>,
+    pub stream: deepgemm_sys::deepgemm_cuda_stream_t,
+}
+
+/// Validates row-major BF16 inputs and returns the contiguous BF16 output shape.
+/// The TMA row strides require positive K and N divisible by eight. M may be zero.
+pub fn bf16_gemm_nt_output_shape(a: &TensorSpec<2>, b: &TensorSpec<2>) -> Result<[usize; 2]> {
+    let [m, k] = a.shape;
+    let [n, weight_k] = b.shape;
+    if weight_k != k || n == 0 || k == 0 || !n.is_multiple_of(8) || !k.is_multiple_of(8) {
+        return Err(Error::InvalidArgument(
+            "BF16 GEMM expects A[m,k], B[n,k] with positive K and N divisible by 8".into(),
+        ));
+    }
+    if [m, n, k].into_iter().any(|dim| dim > i32::MAX as usize) {
+        return Err(Error::InvalidArgument(
+            "BF16 GEMM dimensions must fit in i32".into(),
+        ));
+    }
+    for (spec, name) in [(a, "a"), (b, "b")] {
+        require_dtype(spec, DType::BF16, name)?;
+        if spec.shape[0] > 0 {
+            require_contiguous(spec, name)?;
+        }
+    }
+    Ok([m, n])
+}
+
+/// Launches the architecture's dense BF16 NT kernel with FP32 accumulation.
+///
+/// # Safety
+/// The device buffers must have the stated layouts and remain live until the
+/// stream completes. The output must not overlap either input. The native
+/// launch checks the 16-byte address alignment required by TMA.
+pub unsafe fn bf16_gemm_nt(params: &Bf16GemmNtLaunch) -> Result<()> {
+    let shape = bf16_gemm_nt_output_shape(&params.a.spec, &params.b.spec)?;
+    require_spec(
+        params.d.spec,
+        TensorSpec::contiguous(DType::BF16, shape),
+        "d",
+    )?;
+    let raw = deepgemm_sys::deepgemm_bf16_gemm_nt_params_t {
+        a: params.a.to_raw()?,
+        b: params.b.to_raw()?,
+        d: params.d.to_raw()?,
+        stream: params.stream,
+    };
+    // SAFETY: the caller guarantees valid storage and stream for this launch.
+    Error::check_raw_status(unsafe { deepgemm_sys::deepgemm_bf16_gemm_nt(&raw) })
+}
+
 /// Shape and dtype contract for transforming FP8 GEMM scales.
 ///
 /// Tensor contract:
@@ -28,13 +84,15 @@ pub struct Fp8GemmScaleTransformSpec {
     pub gran_k: usize,
 }
 
-/// Shape and dtype contract for dense FP8 `nt` GEMM.
+/// Shape and dtype contract for dense FP8 or FP8 × MXFP4 `nt` GEMM.
 ///
 /// Tensor contract:
 /// - `a`: `FP8_E4M3 [m, k]`, row-major contiguous.
 /// - `b`: `FP8_E4M3 [n, k]`, row-major contiguous. This is the logical
 ///   transposed RHS; the operation computes `a @ b.T`.
 /// - `d`: `BF16 [m, n]`, row-major contiguous.
+/// - On SM100/SM12x, `b` may instead be packed FP4 E2M1 `[n, k/2]`
+///   with K divisible by 128 and one UE8M0 scale per 32 logical K elements.
 ///
 /// Scale contract:
 /// - SM90:
@@ -42,10 +100,11 @@ pub struct Fp8GemmScaleTransformSpec {
 ///     `[1, aligned_m]`.
 ///   - `b_scale`: raw block scale `F32 [ceil(n / 128), ceil(k / 128)]`,
 ///     row-major contiguous.
-/// - SM100:
+/// - SM100/SM12x:
 ///   - `a_scale`: transformed packed UE8M0 `[m, ceil(k / 512)]`, strides
 ///     `[1, aligned_m]`.
-///   - `b_scale`: transformed packed UE8M0 `[n, ceil(k / 512)]`, strides
+///   - `b_scale`: transformed packed UE8M0 `[n, ceil(k / 512)]` for FP8,
+///     or `[n, k / 128]` for MXFP4 (four per-32 scales per word), strides
 ///     `[1, aligned_n]`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Fp8GemmNtSpec {
@@ -53,7 +112,7 @@ pub struct Fp8GemmNtSpec {
     pub a: TensorSpec<2>,
     /// LHS scale tensor, architecture-specific as described in the type docs.
     pub a_scale: TensorSpec<2>,
-    /// RHS tensor: `FP8_E4M3 [n, k]`, interpreted as `b.T`.
+    /// RHS tensor: FP8 `[n, k]` or packed FP4 `[n, k/2]`, interpreted as `b.T`.
     pub b: TensorSpec<2>,
     /// RHS scale tensor, architecture-specific as described in the type docs.
     pub b_scale: TensorSpec<2>,
@@ -63,13 +122,13 @@ pub struct Fp8GemmNtSpec {
 
 /// Raw launch arguments for transforming FP8 GEMM scales.
 #[derive(Debug, Copy, Clone)]
-pub struct Fp8GemmScaleTransformLaunch {
+pub struct Fp8GemmScaleTransformLaunch<const RANK: usize = 2> {
     /// Raw FP32 scale tensor:
     /// `F32 [ceil(mn / gran_mn), ceil(k / gran_k)]`.
-    pub scale: TensorArg<2>,
+    pub scale: TensorArg<RANK>,
     /// Transformed scale tensor. Dtype and dims are defined by
     /// `fp8_gemm_scale_layout(mn, k, gran_k, transformed_dtype)`.
-    pub transformed: TensorOut<2>,
+    pub transformed: TensorOut<RANK>,
     /// Number of logical rows in `scale`.
     pub mn: usize,
     /// GEMM K dimension before scale blocking.
@@ -96,14 +155,14 @@ impl Fp8GemmScaleTransformLaunch {
     }
 }
 
-/// Raw launch arguments for dense FP8 `nt` GEMM.
+/// Raw launch arguments for dense FP8 or FP8 × MXFP4 `nt` GEMM.
 #[derive(Debug, Copy, Clone)]
 pub struct Fp8GemmNtLaunch {
     /// LHS tensor: `FP8_E4M3 [m, k]`.
     pub a: TensorArg<2>,
     /// LHS scale tensor, architecture-specific as described in `Fp8GemmNtSpec`.
     pub a_scale: TensorArg<2>,
-    /// RHS tensor: `FP8_E4M3 [n, k]`, interpreted as `b.T`.
+    /// RHS tensor: FP8 `[n, k]` or packed FP4 `[n, k/2]`, interpreted as `b.T`.
     pub b: TensorArg<2>,
     /// RHS scale tensor, architecture-specific as described in `Fp8GemmNtSpec`.
     pub b_scale: TensorArg<2>,
@@ -185,6 +244,26 @@ pub fn fp8_gemm_scale_layout(
 /// `stream` has completed.
 pub unsafe fn fp8_gemm_transform_scale(params: &Fp8GemmScaleTransformLaunch) -> Result<()> {
     validate_fp8_gemm_scale_transform_spec(&params.spec())?;
+    unsafe { launch_scale_transform(params) }
+}
+
+/// Transforms a contiguous stack of expert scales in a single kernel launch.
+/// The leading axis indexes experts. Each expert has the same raw and transformed
+/// scale layout as [`fp8_gemm_transform_scale`].
+///
+/// # Safety
+///
+/// Pointers must describe live device allocations of the specified layouts on
+/// the launch stream until the transform completes.
+pub unsafe fn fp8_gemm_transform_grouped_scale(
+    params: &Fp8GemmScaleTransformLaunch<3>,
+) -> Result<()> {
+    unsafe { launch_scale_transform(params) }
+}
+
+unsafe fn launch_scale_transform<const RANK: usize>(
+    params: &Fp8GemmScaleTransformLaunch<RANK>,
+) -> Result<()> {
     let raw = deepgemm_sys::deepgemm_fp8_gemm_scale_transform_params_t {
         scale: params.scale.to_raw()?,
         transformed: params.transformed.to_raw()?,
@@ -199,21 +278,61 @@ pub unsafe fn fp8_gemm_transform_scale(params: &Fp8GemmScaleTransformLaunch) -> 
     Error::check_raw_status(status)
 }
 
-/// Launches dense FP8 `nt` GEMM through the raw DeepGEMM C ABI.
-///
-/// Computes `d = a @ b.T` with `a: FP8_E4M3 [m, k]`,
-/// `b: FP8_E4M3 [n, k]`, and `d: BF16 [m, n]`.
+/// Returns the number of FP32 scratch elements required by the current device's dense GEMM plan.
+/// Zero means split-K is unnecessary. Query again if the effective SM count changes.
+pub fn fp8_fp4_gemm_nt_workspace_elements(spec: &Fp8GemmNtSpec) -> Result<usize> {
+    let arch = crate::runtime::device_info()?.arch()?;
+    let dims = validate_fp8_gemm_nt_spec(spec, arch)?;
+    let mut elements = 0;
+    let status = unsafe {
+        deepgemm_sys::deepgemm_fp8_fp4_gemm_nt_workspace_elements(
+            usize_to_i64(dims.m, "m")?,
+            usize_to_i64(dims.n, "n")?,
+            usize_to_i64(spec.a.shape[1], "k")?,
+            spec.b.dtype.to_sys(),
+            &mut elements,
+        )
+    };
+    Error::check_raw_status(status)?;
+    usize::try_from(elements)
+        .map_err(|_| Error::InvalidArgument("GEMM workspace size overflowed".into()))
+}
+
+/// Launches dense FP8 NT GEMM without split-K scratch space.
 ///
 /// # Safety
-///
-/// All pointers must refer to valid CUDA device buffers matching the attached
-/// shape and dtype metadata. Buffers must remain live until work enqueued on
-/// `stream` has completed.
+/// All device buffers must remain live until work on the stream completes.
 pub unsafe fn fp8_gemm_nt(params: &Fp8GemmNtLaunch) -> Result<()> {
+    require_dtype(&params.b.spec, DType::Fp8E4M3, "b")?;
+    unsafe { fp8_fp4_gemm_nt(params, None) }
+}
+
+/// Launches dense FP8 or FP8 × MXFP4 NT GEMM with optional caller-owned FP32 scratch.
+/// A supplied workspace must have at least the element count returned by
+/// [`fp8_fp4_gemm_nt_workspace_elements`]; without scratch, split-K is disabled.
+///
+/// # Safety
+/// All buffers, including scratch, must be valid, non-overlapping device
+/// allocations and remain live until work enqueued on the stream completes.
+pub unsafe fn fp8_fp4_gemm_nt(
+    params: &Fp8GemmNtLaunch,
+    workspace: Option<TensorOut<1>>,
+) -> Result<()> {
     let arch = crate::runtime::device_info()?.arch()?;
     let expected_d = fp8_gemm_nt_output_layout(&params.spec(), arch)?.logical_spec();
     require_spec(params.d.spec, expected_d, "d")?;
-
+    let (workspace_ptr, workspace_elements) = if let Some(workspace) = workspace {
+        require_dtype(&workspace.spec, DType::F32, "workspace")?;
+        require_contiguous(&workspace.spec, "workspace")?;
+        if workspace.data.is_null() {
+            return Err(Error::InvalidArgument(
+                "GEMM workspace must not be null".into(),
+            ));
+        }
+        (workspace.data.cast::<f32>(), workspace.spec.shape[0] as u64)
+    } else {
+        (core::ptr::null_mut(), 0)
+    };
     let raw = deepgemm_sys::deepgemm_fp8_gemm_nt_params_t {
         a: params.a.to_raw()?,
         a_scale: params.a_scale.to_raw()?,
@@ -222,8 +341,9 @@ pub unsafe fn fp8_gemm_nt(params: &Fp8GemmNtLaunch) -> Result<()> {
         d: params.d.to_raw()?,
         stream: params.stream,
     };
-    // SAFETY: the caller upholds pointer and stream validity; `raw` is valid for this call.
-    let status = unsafe { deepgemm_sys::deepgemm_fp8_gemm_nt(&raw) };
+    // SAFETY: the caller upholds buffer lifetime and stream validity.
+    let status =
+        unsafe { deepgemm_sys::deepgemm_fp8_fp4_gemm_nt(&raw, workspace_ptr, workspace_elements) };
     Error::check_raw_status(status)
 }
 
@@ -258,7 +378,15 @@ fn validate_fp8_gemm_nt_spec(spec: &Fp8GemmNtSpec, arch: Arch) -> Result<GemmDim
     require_contiguous(&spec.b, "b")?;
     require_contiguous(&spec.d, "d")?;
     require_dtype(&spec.a, DType::Fp8E4M3, "a")?;
-    require_dtype(&spec.b, DType::Fp8E4M3, "b")?;
+    let mixed_fp4 = spec.b.dtype == DType::PackedFp4E2M1;
+    if mixed_fp4 && arch == Arch::Sm90 {
+        return Err(Error::UnsupportedArch(
+            "mixed FP8/FP4 GEMM requires Blackwell".into(),
+        ));
+    }
+    if !mixed_fp4 {
+        require_dtype(&spec.b, DType::Fp8E4M3, "b")?;
+    }
     require_dtype(&spec.d, DType::BF16, "d")?;
 
     let m = spec.a.shape[0];
@@ -267,9 +395,14 @@ fn validate_fp8_gemm_nt_spec(spec: &Fp8GemmNtSpec, arch: Arch) -> Result<GemmDim
     require_positive(m, "m")?;
     require_positive(n, "n")?;
     require_positive(k, "k")?;
-    if spec.b.shape[1] != k {
+    if if mixed_fp4 {
+        k % 128 != 0 || spec.b.shape[1] != k / 2
+    } else {
+        spec.b.shape[1] != k
+    } {
         return Err(Error::InvalidArgument(
-            "b shape must be [n, k] with the same k as a".into(),
+            "FP8 GEMM b must be [n, k]; packed FP4 b must be [n, k/2] with k divisible by 128"
+                .into(),
         ));
     }
     require_shape(spec.d.shape, [m, n], "d")?;
@@ -289,11 +422,12 @@ fn validate_fp8_gemm_nt_spec(spec: &Fp8GemmNtSpec, arch: Arch) -> Result<GemmDim
                 "b_scale",
             )?;
         }
-        Arch::Sm100 => {
+        Arch::Sm100 | Arch::Sm120 => {
             let expected_a_scale =
                 fp8_gemm_scale_layout(m, k, 128, DType::PackedUe8M0)?.logical_spec();
             let expected_b_scale =
-                fp8_gemm_scale_layout(n, k, 128, DType::PackedUe8M0)?.logical_spec();
+                fp8_gemm_scale_layout(n, k, if mixed_fp4 { 32 } else { 128 }, DType::PackedUe8M0)?
+                    .logical_spec();
             require_spec(spec.a_scale, expected_a_scale, "a_scale")?;
             require_spec(spec.b_scale, expected_b_scale, "b_scale")?;
         }
@@ -387,6 +521,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bf16_nt_output_shape_checks_k_and_tma_strides() {
+        let matrix = |shape| TensorSpec::contiguous(DType::BF16, shape);
+        let b = matrix([24, 40]);
+        for m in [0, 1, 137] {
+            assert_eq!(
+                bf16_gemm_nt_output_shape(&matrix([m, 40]), &b).unwrap(),
+                [m, 24]
+            );
+        }
+        assert!(bf16_gemm_nt_output_shape(&matrix([3, 48]), &b).is_err());
+        assert!(bf16_gemm_nt_output_shape(&matrix([3, 39]), &matrix([24, 39])).is_err());
+        assert!(bf16_gemm_nt_output_shape(&matrix([3, 40]), &matrix([7, 40])).is_err());
+        assert!(
+            bf16_gemm_nt_output_shape(
+                &matrix([3, 40]),
+                &TensorSpec {
+                    strides: [1, 24],
+                    ..b
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn scale_layout_f32_is_mn_major_and_tma_aligned() {
         let layout = fp8_gemm_scale_layout(4097, 7168, 128, DType::F32).unwrap();
         assert_eq!(layout.dtype, DType::F32);
@@ -471,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn sm100_spec_accepts_packed_transformed_scales() {
+    fn blackwell_spec_accepts_packed_transformed_scales() {
         let spec = Fp8GemmNtSpec {
             a: TensorSpec::contiguous(DType::Fp8E4M3, [128, 7168]),
             a_scale: fp8_gemm_scale_layout(128, 7168, 128, DType::PackedUe8M0)
@@ -484,5 +643,30 @@ mod tests {
             d: TensorSpec::contiguous(DType::BF16, [128, 2112]),
         };
         assert!(validate_fp8_gemm_nt_spec(&spec, Arch::Sm100).is_ok());
+        assert!(validate_fp8_gemm_nt_spec(&spec, Arch::Sm120).is_ok());
+    }
+    #[test]
+    fn mixed_fp8_fp4_spec_uses_logical_k_and_per32_weight_scales() {
+        let mut spec = Fp8GemmNtSpec {
+            a: TensorSpec::contiguous(DType::Fp8E4M3, [3, 512]),
+            a_scale: fp8_gemm_scale_layout(3, 512, 128, DType::PackedUe8M0)
+                .unwrap()
+                .logical_spec(),
+            b: TensorSpec::contiguous(DType::PackedFp4E2M1, [72, 256]),
+            b_scale: fp8_gemm_scale_layout(72, 512, 32, DType::PackedUe8M0)
+                .unwrap()
+                .logical_spec(),
+            d: TensorSpec::contiguous(DType::BF16, [3, 72]),
+        };
+        assert!(validate_fp8_gemm_nt_spec(&spec, Arch::Sm120).is_ok());
+        assert!(validate_fp8_gemm_nt_spec(&spec, Arch::Sm100).is_ok());
+        assert!(matches!(
+            validate_fp8_gemm_nt_spec(&spec, Arch::Sm90),
+            Err(Error::UnsupportedArch(_))
+        ));
+        spec.b_scale = fp8_gemm_scale_layout(72, 512, 128, DType::PackedUe8M0)
+            .unwrap()
+            .logical_spec();
+        assert!(validate_fp8_gemm_nt_spec(&spec, Arch::Sm120).is_err());
     }
 }
