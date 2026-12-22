@@ -545,16 +545,23 @@ void set_kernel_materialization_hook(deepgemm_kernel_materialization_hook_t hook
   g_kernel_materialization_hook = hook;
 }
 
+KernelHeader::KernelHeader(const char* text)
+    : source(text), cache_tag(hex_u64(fnv1a64(source))) {}
+
 std::shared_ptr<KernelRuntime> build_kernel(
     const std::string& name,
-    const std::string& code) {
+    const std::string& code,
+    const KernelHeader* header) {
   if (!runtime_is_initialized()) {
     throw_status(DEEPGEMM_STATUS_INVALID_ARGUMENT, "deepgemm_init must be called before launching kernels");
   }
 
   const auto config = compiler_config();
   // Separate this kernel ABI from cached cubins built against DeepSeek headers.
-  const auto cache_key = "sgl-v0.2.9$$" + name + "$$" + config.nvcc.string() + "$$" + config.flags + "$$" + code;
+  auto cache_key = "sgl-v0.2.9$$" + name + "$$" + config.nvcc.string() + "$$" + config.flags + "$$" + code;
+  if (header) {
+    cache_key += "$$header=" + header->cache_tag;
+  }
   const auto hash = hex_u64(fnv1a64(cache_key));
   const auto dir_path = cache_root() / "cache" / ("kernel." + name + "." + hash);
   if (auto runtime = load_cached_kernel(name, cache_key, dir_path)) {
@@ -572,7 +579,11 @@ std::shared_ptr<KernelRuntime> build_kernel(
 
   const auto code_path = tmp_dir / "kernel.cu";
   const auto cubin_path = tmp_dir / "kernel.cubin";
-  write_file(code_path, code);
+  if (header) {
+    write_file(code_path, header->source + "\n" + code);
+  } else {
+    write_file(code_path, code);
+  }
 
   const auto command =
       "cd " + shell_quote(tmp_root.string()) + " && " +

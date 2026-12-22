@@ -227,12 +227,16 @@ pub fn fp8_fp4_mqa_logits(
             device_info.device
         ));
     }
-    let layout = deepgemm::mqa_logits_layout(&spec, device_info.arch()?)?;
-    let allocation = Tensor::zeros(
-        (layout.allocation_shape[0], layout.allocation_shape[1]),
-        config.logits_dtype,
-        q.device(),
-    )?;
+    let arch = device_info.arch()?;
+    let layout = deepgemm::mqa_logits_layout(&spec, arch)?;
+    let shape = (layout.allocation_shape[0], layout.allocation_shape[1]);
+    let allocation = if arch == deepgemm::Arch::Sm90 {
+        // SAFETY: the SM90 kernel writes the scored tiles and zeros their
+        // complement, including padded rows and columns, before returning logits.
+        unsafe { Tensor::empty(shape, config.logits_dtype, q.device())? }
+    } else {
+        Tensor::zeros(shape, config.logits_dtype, q.device())?
+    };
     let [rows, cols] = layout.logical_shape;
     let logits = allocation.narrow(0, 0, rows)?.narrow(1, 0, cols)?;
 

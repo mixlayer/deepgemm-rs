@@ -245,7 +245,10 @@ pub fn paged_mqa_logits_layout(spec: &PagedMqaLogitsSpec, arch: Arch) -> Result<
 /// # Safety
 ///
 /// All pointers must refer to valid CUDA device buffers matching the attached shape and dtype
-/// metadata. Buffers must remain live until work enqueued on `stream` has completed.
+/// metadata. Allocate `logits` for the full `allocation_shape` returned by
+/// [`mqa_logits_layout`], including padded rows and columns. Pass its logical
+/// shape and strides in the descriptor. Buffers must remain live until work
+/// enqueued on `stream` has completed.
 pub unsafe fn fp8_fp4_mqa_logits(params: &MqaLogitsLaunch) -> Result<()> {
     let arch = crate::runtime::device_info()?.arch()?;
     let expected_logits = mqa_logits_layout(&params.spec(), arch)?.logical_spec();
