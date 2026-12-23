@@ -66,9 +66,17 @@ void set_pdl(bool enabled);
 bool pdl_enabled();
 void set_kernel_materialization_hook(deepgemm_kernel_materialization_hook_t hook);
 
+// Hash an embedded CUDA header once and prepend it only on a JIT cache miss.
+struct KernelHeader {
+  explicit KernelHeader(const char* text);
+  const std::string source;
+  const std::string cache_tag;
+};
+
 std::shared_ptr<KernelRuntime> build_kernel(
     const std::string& name,
-    const std::string& code);
+    const std::string& code,
+    const KernelHeader* header = nullptr);
 
 CUlaunchConfig make_launch_config(
     CUfunction kernel,

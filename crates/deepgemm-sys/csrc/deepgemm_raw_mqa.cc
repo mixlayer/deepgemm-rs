@@ -2,6 +2,7 @@
 
 #include "deepgemm_raw_runtime.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <sstream>
 #include <string>
@@ -196,22 +197,15 @@ std::string sm90_mqa_logits_code(
     int block_kv,
     int num_q_stages,
     int num_kv_stages,
-    int num_sms,
-    int num_specialized_threads,
-    int num_math_threads,
     deepgemm_dtype_t logits_dtype) {
   std::ostringstream code;
   code
-      << "#include <deep_gemm/legacy/impls/sm90_fp8_mqa_logits.cuh>\n\n"
-      << "using namespace deep_gemm::legacy;\n\n"
       << "static void __instantiate_kernel() {\n"
-      << "    auto ptr = reinterpret_cast<void*>(&sm90_fp8_mqa_logits<\n"
-      << "        " << num_heads << ", " << head_dim << ",\n"
-      << "        " << bool_literal(is_compressed_logits) << ", false,\n"
+      << "    auto ptr = reinterpret_cast<void*>(&deepgemm_rs::sm90_fp8_mqa_logits<\n"
+      << "        " << num_heads << ", " << head_dim << ", "
+      << bool_literal(is_compressed_logits) << ",\n"
       << "        " << block_q << ", " << block_kv << ",\n"
       << "        " << num_q_stages << ", " << num_kv_stages << ",\n"
-      << "        " << num_sms << ",\n"
-      << "        " << num_specialized_threads << ", " << num_math_threads << ",\n"
       << "        " << kernel_dtype_name(logits_dtype) << "\n"
       << "    >);\n"
       << "};\n";
@@ -460,8 +454,10 @@ void launch_sm90_sm120_mqa_logits(
     bool sm120 = false) {
   const bool is_fp4 = params.has_q_scale;
   constexpr int num_specialized_threads = 128;
-  const int num_q_stages = sm120 ? 2 : 3;
-  const int num_kv_stages = is_fp4 ? 5 : 3;
+  // The SM90 producer prefetches one Q tile ahead. Use the remaining
+  // shared memory to stage a fourth KV tile for the inner loop.
+  constexpr int num_q_stages = 2;
+  const int num_kv_stages = sm120 ? (is_fp4 ? 5 : 3) : 4;
   const int num_math_threads = sm120 ? 256 : 512;
   const int head_bytes = is_fp4 ? head_dim / 2 : head_dim;
   const bool is_compressed_logits = params.max_seqlen_k > 0;
@@ -484,10 +480,15 @@ void launch_sm90_sm120_mqa_logits(
       block_kv,
       head_bytes,
       head_bytes, 0, false, false);
+  // SM90 loads from an aligned start, but the last scale can end mid-vector.
+  // Give TMA the actual length so out-of-range elements are zero-filled.
+  const int scale_cols = sm120
+      ? as_i32(get_tma_aligned_size(seq_len_kv, dtype_element_size(params.kv_scale.dtype)), "kv_scale aligned size")
+      : seq_len_kv;
   const auto tensor_map_kv_scales = make_tma_2d_desc(
       params.kv_scale.data,
       params.kv_scale.dtype,
-      as_i32(get_tma_aligned_size(seq_len_kv, dtype_element_size(params.kv_scale.dtype)), "kv_scale aligned size"),
+      scale_cols,
       1,
       block_kv,
       1,
@@ -512,30 +513,29 @@ void launch_sm90_sm120_mqa_logits(
   smem_size += num_kv_stages * smem_kv_size_per_stage;
   smem_size += num_q_stages * smem_weight_size_per_stage;
   smem_size += num_kv_stages * kv_scale_size_per_stage;
-  smem_size += (num_q_stages * 2 + num_kv_stages * 2 +
-      (sm120 ? 0 : (num_math_threads / 128) * 2)) * 8;
+  smem_size += (num_q_stages + num_kv_stages) * 2 * 8;
   if (is_fp4) {
     smem_size += num_q_stages * block_q * num_heads * 4;
-  } else {
+  } else if (sm120) {
     smem_size += 4;
   }
 
-  const auto runtime = build_kernel(
-      sm120 ? (is_fp4 ? "sm120_fp4_mqa_logits" : "sm120_fp8_mqa_logits") : "sm90_fp8_mqa_logits",
-      sm120 ? sm120_mqa_logits_code(is_fp4, num_heads, head_dim, is_compressed_logits,
-                                   block_q, num_kv_stages, num_sms, params.logits.dtype)
-            : sm90_mqa_logits_code(
-          num_heads,
-          head_dim,
-          is_compressed_logits,
-          block_q,
-          block_kv,
-          num_q_stages,
-          num_kv_stages,
-          num_sms,
-          num_specialized_threads,
-          num_math_threads,
-          params.logits.dtype));
+  std::shared_ptr<KernelRuntime> runtime;
+  if (sm120) {
+    runtime = build_kernel(
+        is_fp4 ? "sm120_fp4_mqa_logits" : "sm120_fp8_mqa_logits",
+        sm120_mqa_logits_code(is_fp4, num_heads, head_dim, is_compressed_logits,
+                              block_q, num_kv_stages, num_sms, params.logits.dtype));
+  } else {
+    static const KernelHeader header(
+#include "sm90_fp8_mqa_logits.inc"
+    );
+    runtime = build_kernel(
+        "sm90_fp8_mqa_logits",
+        sm90_mqa_logits_code(num_heads, head_dim, is_compressed_logits, block_q,
+                             block_kv, num_q_stages, num_kv_stages, params.logits.dtype),
+        &header);
+  }
 
   const uint32_t seq_len_arg = static_cast<uint32_t>(seq_len);
   const uint32_t seq_len_kv_arg = static_cast<uint32_t>(seq_len_kv);
@@ -547,7 +547,17 @@ void launch_sm90_sm120_mqa_logits(
 
   LaunchArgs launch_args;
   launch_args.grid_x = num_sms;
-  if (sm120 && !is_fp4) {
+  if (!sm120 && seq_len > 0) {
+    // Fill idle SMs without scheduling a second wave. Allow at least four KV
+    // tiles per split using the compact row width when available.
+    const int q_blocks = 1 + (seq_len - 1) / block_q;
+    const int width = is_compressed_logits ? max_seqlen_k_arg : seq_len_kv;
+    const int splits = std::min(num_sms / q_blocks, width / (4 * block_kv));
+    if (splits > 1) {
+      launch_args.grid_x = q_blocks;
+      launch_args.grid_y = splits;
+    }
+  } else if (sm120 && !is_fp4) {
     const int q_blocks = (seq_len + block_q - 1) / block_q;
     const int kv_blocks = (seq_len_kv + block_kv - 1) / block_kv;
     if (q_blocks < num_sms && kv_blocks > 1) {

@@ -122,6 +122,8 @@ typedef struct deepgemm_mqa_logits_params_t {
   deepgemm_tensor_t weights;
   deepgemm_tensor_t cu_seq_len_k_start;
   deepgemm_tensor_t cu_seq_len_k_end;
+  // Use the logical shape and strides from deepgemm_mqa_logits_layout.
+  // The buffer must cover allocation_shape, including row and column padding.
   deepgemm_tensor_mut_t logits;
   bool clean_logits;
   int64_t max_seqlen_k;

@@ -19,6 +19,7 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_runtime.cc");
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_mqa.h");
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_mqa.cc");
+    println!("cargo:rerun-if-changed=csrc/sm90_fp8_mqa_logits.cuh");
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_qsa.cc");
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_gemm.h");
     println!("cargo:rerun-if-changed=csrc/deepgemm_raw_gemm.cc");
@@ -39,9 +40,19 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=dl");
     }
 
+    // The JIT runs in deployments that only ship the upstream include tree.
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    let sm90_mqa = include_str!("csrc/sm90_fp8_mqa_logits.cuh");
+    std::fs::write(
+        out_dir.join("sm90_fp8_mqa_logits.inc"),
+        format!("R\"cuda({sm90_mqa})cuda\""),
+    )
+    .expect("embed the SM90 MQA kernel");
+
     cc::Build::new()
         .cpp(true)
         .std("c++17")
+        .include(out_dir)
         .include(manifest_dir.join("csrc"))
         .include(cuda_include.join("cccl"))
         .include(cuda_include)
@@ -129,11 +140,6 @@ fn validate_deepgemm_root(path: PathBuf, source: &str) -> PathBuf {
     require_path(
         &root,
         "deep_gemm/include/deep_gemm/impls/smxx_layout.cuh",
-        source,
-    );
-    require_path(
-        &root,
-        "deep_gemm/include/deep_gemm/legacy/impls/sm90_fp8_mqa_logits.cuh",
         source,
     );
     require_path(
